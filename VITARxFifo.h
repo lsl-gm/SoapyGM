@@ -29,61 +29,68 @@
 #include <memory>
 #include <mutex>
 
-struct SampleI16
-{
-    int16_t i;
-    int16_t q;
-};
-
-struct TimestampedSample
-{
-    enum TimestampedSampleType : uint8_t
-    {
-        /** This entry is empty. */
-        TYPE_BLANK = 0,
-        /** This entry stores a valid sample. */
-        TYPE_SAMPLE,
-        /** This entry indicates a sequence error was detected in the receive stream at this point. */
-        TYPE_SEQUENCE_ERROR,
-        /** This entry indicates some packets were dropped at this point because the FIFO was full. */
-        TYPE_FIFO_DROPPED,
-    };
-
-    /** The timestamp of this sample. */
-    uint64_t timestampNanoseconds;
-    /** The actual sample, in big-endian. */
-    SampleI16 sample;
-    /** Type of this sample. */
-    TimestampedSampleType type;
-};
-
 /**
  * FIFO for incoming VITA streams. This handles conversion from VITA-49 to SoapySDR data.
  */
 class VITARxFifo
 {
+private:
+    /** An element in the FIFO. */
+    struct Element
+    {
+        enum class Type : uint8_t
+        {
+            /** This entry is empty. */
+            BLANK = 0,
+            /** This entry stores a valid sample. */
+            SAMPLE,
+            /** This entry indicates a sequence error was detected in the receive stream at this point. */
+            SEQUENCE_ERROR,
+            /** This entry indicates some packets were dropped at this point because the FIFO was full. */
+            FIFO_DROPPED,
+        };
+
+        /** The timestamp of this sample. */
+        uint64_t timestampNanoseconds;
+        /** The actual sample, in big-endian. */
+        SampleI16 sample;
+        /** Type of this sample. */
+        Type type;
+    };
+
 public:
     /**
-     * @param streamId the stream identifier
-     * @param numSamples the per-channel fifo length in samples
-     * @param numChannels the number of channels
+     * @param libSampleType the sample format used when reading from the FIFO
+     * @param numSamples the per-channel FIFO length in samples
+     * @param channelMask bitmask of channels represented by this FIFO
      */
     VITARxFifo(
-        uint32_t streamId,
+        SampleType libSampleType,
         uint32_t numSamples,
-        uint32_t numChannels);
+        uint8_t channelMask);
 
-    ~VITARxFifo();
+    ~VITARxFifo() = default;
+
+    constexpr uint8_t getChannelMask()
+    {
+        return mChannelMask;
+    }
+
+    constexpr uint8_t getChannels()
+    {
+        return mChannels;
+    }
 
     /**
-     * Read samples from the FIFO.
+     * Read samples from the FIFO, deinterleaving and converting to native byte order. If the FIFO
+     * is empty, waits for @p timeout for data.
      *
-     * @param bufs the buffers to store the samples in. This is an array of @p numBufs pointers to
+     * @param bufs the buffers to store the samples in. This is an array of mChannels pointers to
      *      arrays of @p numSamples. Samples will be converted to native byte order.
      * @param numBufs the number of buffers to write to, which must be the same as the number of
      *      channels passed in the constructor.
      * @param numSamples the per-channel number of samples in each buffer.
-     * @param timestampNanoseconds an optional pointer to receive the timestamp of the first sample
+     * @param timestampNanoseconds receives the timestamp of the first sample read. If timestamps
      *      read. If provided and timestamps are unavailable this will be set to zero.
      * @param timeoutMicroseconds timeout to wait for available data. If zero, this returns
      *      immediately.
@@ -95,23 +102,17 @@ public:
      *      detected.
      */
     int32_t get(
-        SampleI16* const* bufs,
-        uint32_t numBufs,
+        void* const* bufs,
         uint32_t numSamples,
         TimestampNs& timestampNanoseconds,
         std::chrono::microseconds timeoutMicroseconds);
 
-    /** Gets the stream ID. */
-    uint32_t sid() const
-    {
-        return mSid;
-    };
-
     /**
-     * Write samples to the FIFO.
+     * Write samples to the FIFO. If the FIFO is full then the incoming packet will be dropped and
+     * a marker will be stored when space is available.
      *
      * @param buf the interleaved samples from the VITA-49 packet, in big-endian
-     * @pktNum the sequence number from the VITA-49 packet
+     * @pktNum the sequence number from the VITA-49 packet, 0x0-0xF
      * @numSamples the total number of samples in the VITA-49 packet
      * @timestampSeconds the seconds portion of the VITA-49 timestamp
      * @timestampPicoseconds the picoseconds portion of the VITA-49 timestamp
@@ -123,11 +124,6 @@ public:
         uint32_t timestampSeconds,
         uint64_t timestampPicoseconds);
 
-    bool isRx() const
-    {
-        return true;
-    };
-
     /**
      * Set dynamically-configurable options.
      * 
@@ -136,21 +132,24 @@ public:
     void setRxOptions(double sampleRate);
 
 private:
-    const uint32_t mSid;
+    /** The sample format used when reading from the FIFO. */
+    const SampleType mLibSampleType;
 
-    /** Number of channels represented by this ring buffer. */
+    /** Bitmask of channels represented by this FIFO. */
+    const uint8_t mChannelMask;
+    /** Count of channels represented by this FIFO. */
     const uint32_t mChannels;
 
-    /** Ring buffer of interleaved channels. Size must be a multiple of ::mChannels. */
-    const std::unique_ptr<TimestampedSample[]> mBuf;
     /** Total number of elements in mBuf. Must be a multiple of ::mChannels. */
     const uint32_t mBufLen;
+    /** Ring buffer of interleaved channels. Size must be a multiple of ::mChannels. */
+    const std::unique_ptr<Element[]> mBuf;
 
     /**
      * Index into the head element in mBuf, i.e. the next element to write. Must be a multiple of
      * ::mChannels. If mHead == mTail, the FIFO is empty.
      */
-    uint32_t mHead;
+    uint32_t mHead = 0;
     /** Mutex protecting mHead. */
     std::mutex mHeadMutex;
     /** Condition variable for signalling updates to mHead. */
@@ -160,20 +159,29 @@ private:
      * Index into the tail element in mBuf, i.e. the next element to read. Must be a multiple of
      * ::mChannels. If mHead == mTail, the FIFO is empty.
      */
-    uint32_t mTail;
+    uint32_t mTail = 0;
     /** Mutex protecting mTail. */
     std::mutex mTailMutex;
     // No condition variable needed as if the FIFO is full we drop rather than waiting.
 
-    uint64_t mPicosecondsPerSample;
+    uint64_t mPicosecondsPerSample = 1;
 
     /**
      * Set if we dropped an incoming packet because the FIFO was full. Cleared when we next store
      * a packet (and store the TYPE_FIFO_DROPPED marker).
      */
-    bool mFifoWasFull;
+    bool mFifoWasFull = false;
 
-    /** The next expected packet number, or ::mNoPacket if uninitialised. */
-    uint32_t mNextPktNum;
-    static const uint32_t mNoPacket = 999;
+    /**
+     * The next expected packet number, or kNoPacket to signal that we've yet to receive a packet.
+     */
+    uint32_t mNextPktNum = kNoPacket;
+    static constexpr uint32_t kNoPacket = 999;
+
+    template<typename TLibSample>
+    int32_t getImpl(
+        TLibSample* const* const bufs,
+        uint32_t numSamples,
+        TimestampNs& timestampNanoseconds,
+        std::chrono::microseconds timeoutMicroseconds);
 };

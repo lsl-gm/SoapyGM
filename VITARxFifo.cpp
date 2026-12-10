@@ -1,4 +1,4 @@
-/*
+/**
  * VITA receive FIFO implementation.
  *
  * @copyright Copyright (c) 2026 Landguard Systems Limited
@@ -24,41 +24,55 @@
 
 #include "VITARxFifo.h"
 
-#include <bit>
 #include "Logger.h"
+#include "VITA49.h"
 #include "VITATypes.h"
+#include <bit>
 
 VITARxFifo::VITARxFifo(
-    uint32_t streamId,
+    SampleType libSampleType,
     uint32_t numSamples,
-    uint32_t numChannels) :
-    mSid(streamId),
-    mChannels(numChannels),
-    mBuf(std::make_unique<TimestampedSample[]>(numSamples * numChannels)),
+    uint8_t channelMask) :
+    mLibSampleType(libSampleType),
+    mChannelMask(channelMask),
+    mChannels(std::popcount(mChannelMask)),
     mBufLen(numSamples),
-    mHead(0),
-    mTail(0),
-    mFifoWasFull(false),
-    mNextPktNum(mNoPacket)
-{
-}
-
-VITARxFifo::~VITARxFifo()
+    mBuf(std::make_unique<decltype(mBuf)::element_type[]>(mBufLen * mChannels))
 {
 }
 
 int32_t VITARxFifo::get(
-    SampleI16* const* const bufs,
-    uint32_t const numBufs,
+    void* const* const bufs,
     uint32_t const numSamples,
     TimestampNs& timestampNanoseconds,
     std::chrono::microseconds const timeoutMicroseconds)
 {
-    if (numBufs != mChannels)
+    switch (mLibSampleType)
     {
-        Logger::logf(LOG_LEVEL_ERROR, "Channel count mismatch, expected %u got %u", mChannels, numBufs);
+    case SampleType::CS16:
+        return getImpl(
+            reinterpret_cast<SampleI16* const*>(bufs),
+            numSamples,
+            timestampNanoseconds,
+            timeoutMicroseconds);
+    case SampleType::CF32:
+        return getImpl(
+            reinterpret_cast<SampleF32* const*>(bufs),
+            numSamples,
+            timestampNanoseconds,
+            timeoutMicroseconds);
+    default:
         return VErrUnsupported;
     }
+}
+
+template<typename TLibSample>
+int32_t VITARxFifo::getImpl(
+    TLibSample* const* const bufs,
+    uint32_t const numSamples,
+    TimestampNs& timestampNanoseconds,
+    std::chrono::microseconds const timeoutMicroseconds)
+{
     timestampNanoseconds = 0;
 
     // Check for available samples, waiting if requested
@@ -92,21 +106,21 @@ int32_t VITARxFifo::get(
     // we advance the tail pointer.
     const auto peekType = peek.type;
 
-    if (peekType == TimestampedSample::TYPE_SEQUENCE_ERROR ||
-        peekType == TimestampedSample::TYPE_FIFO_DROPPED)
+    if (peekType == Element::Type::SEQUENCE_ERROR ||
+        peekType == Element::Type::FIFO_DROPPED)
     {
         // It's an error. Consume it (for all channels) and we'll report it further down.
-        tail = (tail + numBufs) % mBufLen;
+        tail = (tail + mChannels) % mBufLen;
     }
 
     uint32_t inputCount = 0; // Count of samples read from FIFO
     uint32_t outputCount = 0; // Count of samples written to each buffer
-    if (peekType == TimestampedSample::TYPE_SAMPLE)
+    if (peekType == Element::Type::SAMPLE)
     {
-        // Copy and deinterleave min(used, numBufs * numSamples) into the output buffers, stopping
-        // if we reach an error.
+        // Copy, convert, and deinterleave min(used, mChannels * numSamples) into the output buffers,
+        // stopping if we reach an error marker.
 
-        const auto inputLimit = std::min(used, numBufs * numSamples);
+        const auto inputLimit = std::min(used, mChannels * numSamples);
         for (; inputCount < inputLimit; outputCount++)
         {
             bool errorDetected = false;
@@ -116,8 +130,8 @@ int32_t VITARxFifo::get(
                 const auto& input = mBuf[tail];
                 auto& output = bufs[channel][outputCount];
 
-                if (input.type == TimestampedSample::TYPE_SEQUENCE_ERROR ||
-                    input.type == TimestampedSample::TYPE_FIFO_DROPPED)
+                if (input.type == Element::Type::SEQUENCE_ERROR ||
+                    input.type == Element::Type::FIFO_DROPPED)
                 {
                     // It's an error. Stop copying and do not consume it (as we'll report it on the
                     // next read)
@@ -126,16 +140,25 @@ int32_t VITARxFifo::get(
                 }
 
                 // Copy and convert sample
-                output = {};
-                if constexpr (std::endian::native == std::endian::big)
+                SampleI16 tempSample = input.sample;
+                if constexpr (std::endian::native != std::endian::big)
                 {
-                    output.i = input.sample.i;
-                    output.q = input.sample.q;
+                    // Convert from VITA49 to native order
+                    tempSample.i = std::byteswap(tempSample.i);
+                    tempSample.q = std::byteswap(tempSample.q);
+                }
+
+                output = {};
+                if constexpr (std::is_floating_point_v<decltype(output.i)>)
+                {
+                    // Scale value to 0.0-1.0
+                    output.i = static_cast<decltype(output.i)>(tempSample.i) / std::numeric_limits<int16_t>::max();
+                    output.q = static_cast<decltype(output.q)>(tempSample.q) / std::numeric_limits<int16_t>::max();
                 }
                 else
                 {
-                    output.i = std::byteswap(input.sample.i);
-                    output.q = std::byteswap(input.sample.q);
+                    output.i = static_cast<decltype(output.i)>(tempSample.i);
+                    output.q = static_cast<decltype(output.q)>(tempSample.q);
                 }
 
                 tail = (tail + 1) % mBufLen;
@@ -157,14 +180,14 @@ int32_t VITARxFifo::get(
     // Work out what to return
     switch (peekType)
     {
-    case TimestampedSample::TYPE_SAMPLE:
+    case Element::Type::SAMPLE:
         // We converted some number of samples. Return samples read per buffer.
         return outputCount;
-    case TimestampedSample::TYPE_SEQUENCE_ERROR:
+    case Element::Type::SEQUENCE_ERROR:
         // Glitch in VITA49 stream. Probably means the network dropped packets, but could also
         // indicate reordering.
         return VErrOverflow;
-    case TimestampedSample::TYPE_FIFO_DROPPED:
+    case Element::Type::FIFO_DROPPED:
         // Application is too slow.
         return VErrOverflow;
     default:
@@ -193,19 +216,19 @@ void VITARxFifo::rxPacket(
         const uint64_t picoseconds)
         -> uint64_t
     {
-        return seconds * (uint64_t)1e9 +
-            picoseconds / (uint32_t)1e3;
+        return seconds * static_cast<uint64_t>(1e9) +
+            picoseconds / static_cast<uint32_t>(1e3);
     };
 
     // Check for dropped packets
     uint8_t lostPkts = 0;
-    if (mNextPktNum != mNoPacket && pktNum != mNextPktNum)
+    if (mNextPktNum != kNoPacket && pktNum != mNextPktNum)
     {
-        lostPkts = (pktNum - mNextPktNum) & 0xF;
+        lostPkts = (pktNum - mNextPktNum) & V49_DATA_HEADER_PACKET_COUNT_MAX;
         Logger::log(LogLevel::LOG_LEVEL_STREAM_STATUS, STREAM_STATUS_SEQUENCE);
         Logger::logf(LogLevel::LOG_LEVEL_TRACE, "Sequence error detected, %u packet(s) lost", lostPkts);
     }
-    mNextPktNum = (pktNum + 1) & 0xF;
+    mNextPktNum = (pktNum + 1) & V49_DATA_HEADER_PACKET_COUNT_MAX;
 
     // Check if we have enough space
     uint32_t outputRequired = numSamples;
@@ -218,22 +241,21 @@ void VITARxFifo::rxPacket(
     uint32_t outputCapacity = 0;
     {
         std::unique_lock<decltype(mTailMutex)> tailLock(mTailMutex);
-        // Work out how much is consumed, and from that how much is available.
-        auto outputConsumed = ((mHead + mBufLen) - mTail) % mBufLen;
-        outputCapacity = (mBufLen - 1) - outputConsumed;
+        // Work out how much is consumed, and from that how much is available. Subtract one so we
+        // never completely fill the FIFO (otherwise we would get mHead == mTail and be unable to
+        // tell if that means it's empty or full).
+        outputCapacity = mBufLen - (((mHead + mBufLen) - mTail) % mBufLen) - 1;
     }
 
-    if (outputCapacity <= outputRequired)
+    if (outputCapacity < outputRequired)
     {
-        // FIFO can't fit this packet (or doing so would completely fill the FIFO) so return
-        // immediately. 
+        // FIFO is full so return immediately.
         mFifoWasFull = true;
         Logger::log(LogLevel::LOG_LEVEL_STREAM_STATUS, STREAM_STATUS_OVERFLOW);
         return;
     }
 
-    // We have space for our entire packet without completely filling the FIFO (otherwise we would
-    // get mHead == mTail and be unable to tell if that means it's empty or full).
+    // We have space for our entire packet. Copy numSamples into the FIFO.
     auto head = mHead;
 
     if (mFifoWasFull || (lostPkts != 0))
@@ -245,8 +267,8 @@ void VITARxFifo::rxPacket(
 
             output = {};
             output.type = mFifoWasFull
-                ? TimestampedSample::TYPE_FIFO_DROPPED
-                : TimestampedSample::TYPE_SEQUENCE_ERROR;
+                ? Element::Type::FIFO_DROPPED
+                : Element::Type::SEQUENCE_ERROR;
             output.timestampNanoseconds = fnToNanoseconds(
                 timestampSeconds,
                 timestampPicoseconds);
@@ -256,7 +278,6 @@ void VITARxFifo::rxPacket(
         mFifoWasFull = false;
     }
 
-    // Copy numSamples into the FIFO.
     uint32_t inputCount; // Count of samples read from the input buffer
     for (inputCount = 0; inputCount < numSamples; inputCount++)
     {
@@ -265,14 +286,14 @@ void VITARxFifo::rxPacket(
 
         // Copy and timestamp sample
         output = {};
-        output.type = TimestampedSample::TYPE_SAMPLE;
+        output.type = Element::Type::SAMPLE;
         output.timestampNanoseconds = fnToNanoseconds(
             timestampSeconds,
             timestampPicoseconds);
         output.sample = input;
 
         timestampPicoseconds += mPicosecondsPerSample;
-        if (timestampPicoseconds >= (uint64_t)1e12)
+        if (timestampPicoseconds >= static_cast<uint64_t>(1e12))
         {
             timestampSeconds++;
             timestampPicoseconds = 0;

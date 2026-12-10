@@ -25,6 +25,16 @@
 #pragma once
 
 #include <cstdint>
+#include <chrono>
+
+
+/** 
+ * Version of the protocol defined here. 
+ * This applies to the protocol as a whole, not individual packets. 
+ */
+constexpr uint8_t CurrentProtocolVersionMajor = 1;
+constexpr uint8_t CurrentProtocolVersionMinor = 0;
+
 
 #pragma pack(push, 1)
 
@@ -33,6 +43,8 @@ enum PktId : uint8_t
     CMD_GET_INFO = 0,
     CMD_GET_CHAN_INFO = 1,
     CMD_GET_STATUS = 10,
+    CMD_GPIO = 11,
+    CMD_SET_TIME = 12,
     CMD_SET_FREQ = 20,
     CMD_SET_BW = 21,
     CMD_SET_S_RATE = 22,
@@ -48,24 +60,38 @@ enum PktId : uint8_t
     IND_STATUS = 80,
     RSP_INFO = CMD_GET_INFO,
     RSP_CHAN_INFO = CMD_GET_CHAN_INFO,
+    RSP_GPIO = CMD_GPIO,
     /** Generic rejection response. */
     RSP_NAK = 81,
     /** Generic acknowledgement response (success or fail) for commands. */ 
     RSP_ACK = 82,
 };
 
-constexpr uint16_t GmHdrMagic = 'G' | ('M' << 8);       // "GM"
+constexpr uint16_t GmHdrMagic = 'G' | ('m' << 8);       // "Gm"
 
 /** Common message header. */
 struct MsgHdr
 {
     /** Set to ::GmHdrMagic */
     uint16_t magic;
+
     PktId pktId;
+
+    /** Set to CurrentProtocolVersionMajor 
+        Different versions have breaking changes and must be rejected */
+    uint8_t protocolVersionMajor;
+
+    /** Set to CurrentProtocolVersionMinor 
+        Higher versions may have backward compatible additions */
+    uint8_t protocolVersionMinor;       
+
     uint8_t sequenceNumber;
+
     MsgHdr(PktId pid=static_cast<PktId>(0)) :
         magic(GmHdrMagic),
         pktId(pid),
+        protocolVersionMajor(CurrentProtocolVersionMajor),
+        protocolVersionMinor(CurrentProtocolVersionMinor),
         sequenceNumber(0)
     {}
 };
@@ -129,6 +155,43 @@ struct CmdGetStatus
 };
 
 /**
+ * CMD_GPIO
+ *
+ * Get and optionally set the GPIO on the SDR. The SDR will respond with RSP_GPIO.
+ */
+struct CmdGpio
+{
+    MsgHdr hdr;
+    /** Bitmask of valid bits in ::direction */
+    uint32_t directionMask;
+    /** Bitfield of directions (0 = input, 1 = output) to set on GPIOs. */
+    uint32_t direction;
+    /** Bitmask of valid bits in ::value */
+    uint32_t valueMask;
+    /** Bitfield of values (0 = low, 1 = high) to set on GPIOs. */
+    uint32_t value;
+    CmdGpio() :
+        hdr(CMD_GPIO)
+    {};
+};
+
+/**
+ * CMD_SET_TIME
+ *
+ * Set the time on the SDR.
+ */
+struct CmdSetTime
+{
+    MsgHdr hdr;
+    /** The new value to set the RTC to, relative to the epoch in ::GmInfoGeneral::flags. */
+    uint64_t timestampNanoseconds;
+    CmdSetTime() :
+        hdr(CMD_SET_TIME),
+        timestampNanoseconds(0)
+    {};
+};
+
+/**
  * CMD_SET_FREQ
  * 
  * Sets the channel centre frequency.
@@ -157,8 +220,8 @@ struct CmdSetBW
     MsgHdr hdr;
     Direction dir;
     uint8_t ch;
-    uint32_t bwHz;
-    CmdSetBW(Direction d, uint8_t c, uint32_t b) :
+    double bwHz;
+    CmdSetBW(Direction d, uint8_t c, double b) :
         hdr(CMD_SET_BW),
         dir(d),
         ch(c),
@@ -206,10 +269,10 @@ struct CmdSetRxGain   // CMD_SET_RX_GAIN
 {
     MsgHdr hdr;
     uint8_t ch;
-    uint8_t gaindB;
+    double gaindB;
     AGCFLAGS agc;
     /** Sets the channel gain only. */
-    CmdSetRxGain(uint8_t c, uint8_t g) :
+    CmdSetRxGain(uint8_t c, double g) :
         hdr(CMD_SET_RX_GAIN),
         ch(c),
         gaindB(g),
@@ -223,7 +286,7 @@ struct CmdSetRxGain   // CMD_SET_RX_GAIN
         agc(static_cast<AGCFLAGS>((a ? AGC_ON : AGC_OFF) | AGC_SET_AGC))
     {};
     /** Sets the channel gain and AGC mode. */
-    CmdSetRxGain(uint8_t c, uint8_t g, bool a) :
+    CmdSetRxGain(uint8_t c, double g, bool a) :
         hdr(CMD_SET_RX_GAIN),
         ch(c),
         gaindB(g),
@@ -240,8 +303,8 @@ struct CmdSetTxPower
 {
     MsgHdr hdr;
     uint8_t ch;
-    uint8_t powerdBm;
-    CmdSetTxPower(uint8_t c, uint8_t p) :
+    double powerdBm;
+    CmdSetTxPower(uint8_t c, double p) :
         hdr(CMD_SET_TX_POWER),
         ch(c),
         powerdBm(p)
@@ -380,11 +443,26 @@ constexpr uint32_t gmMaxRxChannels = 4;
 constexpr uint32_t gmNameLen = 16;
 constexpr uint32_t gmVerLen = 8;
 
+enum GMINFO_FLAGS : uint16_t
+{
+    /**
+     * Bitmask for time enum. This specifies the epoch used in GmStatus::timestampNanoseconds and
+     * in VITA49 packets.
+     */
+    GMINFO_FLAG_TIME_MASK = 0x0003,
+    /** The SDR uses an unspecified epoch for time. */
+    GMINFO_FLAG_TIME_UNK = 0x0000,
+    /** The SDR uses the unix time_t epoch for time. */
+    GMINFO_FLAG_TIME_UTC = 0x0001,
+    /** The SDR uses the GNSS epoch for time. */
+    GMINFO_FLAG_TIME_GPS = 0x0002,
+};
+
 struct GmInfoGeneral
 {
     uint8_t numTxChannels;
     uint8_t numRxChannels;
-    uint16_t more;
+    GMINFO_FLAGS flags;
     /** Device model */
     char hwName[gmNameLen];
     /** Hardware version */
@@ -398,7 +476,9 @@ struct GmInfoGeneral
     /** Serial number of the device */
     uint32_t hwSn;
     uint32_t gnss;
-    uint32_t gpio;
+    /** The number of GPIOs available (max 32). */
+    uint8_t gpioCount;
+    uint8_t spare[3];
     /** SDR IP address for VITA49 data stream. Only relevant for TX stream. */
     uint32_t txStreamIpAddr;
     /** SDR UDP address for VITA49 data stream. Only relevant for TX stream. */
@@ -414,28 +494,8 @@ struct RspInfo
 {
     MsgHdr hdr;
     GmInfoGeneral info;
-};
-
-struct ChanInfoInternal
-{
-    /** Minimum centre frequency. */
-    double minFrequencyHz;
-    /** Maximum centre frequency. */
-    double maxFrequencyHz;
-    /** Minimum bandwidth. */
-    double minBandwidthHz;
-    /** Maximum bandwidth. */
-    double maxBandwidthHz;
-    /** Minimum sampling rate. */
-    double minSamplingRateHz;
-    /** Maximum sampling rate. */
-    double maxSamplingRateHz;
-    /** Maximum down-converter ratio. */
-    uint16_t maxDcRatio;
-    /** Minimum gain. */
-    uint8_t minGaindB;
-    /** Maximum gain. */
-    uint8_t maxGaindB;
+    RspInfo() : hdr(RSP_INFO) {};
+    RspInfo(GmInfoGeneral &currentInfo) : hdr(RSP_INFO), info(currentInfo) {};
 };
 
 /**
@@ -448,17 +508,54 @@ struct RspChanInfo
     MsgHdr hdr;
     Direction dir;
     uint8_t ch;
-    ChanInfoInternal info;
+
+    /** Minimum centre frequency. */
+    double minFrequencyHz;
+    /** Maximum centre frequency. */
+    double maxFrequencyHz;
+    /** Minimum bandwidth. */
+    double minBandwidthHz;
+    /** Maximum bandwidth. */
+    double maxBandwidthHz;
+    /** Minimum sampling rate. */
+    double minSamplingRateHz;
+    /** Maximum sampling rate. */
+    double maxSamplingRateHz;
+    /** Maximum down-converter / up-converter ratio. */
+    uint16_t maxDcRatio;
+    /** Minimum gain for RX, or full scale power in dBm for TX. */
+    double minGaindB;
+    /** Maximum gain for RX, or full scale power in dBm for TX. */
+    double maxGaindB;
+    /** Size of the fifo for this channel. Applies to TX channels only. */
+    uint32_t fifoCapacity;
+    RspChanInfo() : hdr(RSP_CHAN_INFO) {};
+    RspChanInfo(Direction d, uint8_t c, double minFreq, double maxFreq, double minBw, double maxBw, double minRate, double maxRate, uint16_t maxDc, double minGain, double maxGain, uint32_t maxFifo) :
+        hdr(RSP_CHAN_INFO),
+        dir(d),
+        ch(c),
+        minFrequencyHz(minFreq),
+        maxFrequencyHz(maxFreq),
+        minBandwidthHz(minBw),
+        maxBandwidthHz(maxBw),
+        minSamplingRateHz(minRate),
+        maxSamplingRateHz(maxRate),
+        maxDcRatio(maxDc),
+        minGaindB(minGain),
+        maxGaindB(maxGain),
+        fifoCapacity(maxFifo) 
+        {};
+
 };
 
 enum GMRX_FLAGS : uint8_t
 {
     /** "enabled" in FED ICD terms */
-    GMRXF_ENABLED = 1,
+    GMRXF_ENABLED = 0x01,
     /** is sending to VITA */
-    GMRXF_STREAMING = 2,
+    GMRXF_STREAMING = 0x02,
     /** AGC enabled */
-    GMRXF_AGC = 4,
+    GMRXF_AGC = 0x04,
 };
 
 struct GmRxStatus
@@ -466,9 +563,9 @@ struct GmRxStatus
     double frequencyHz;
     /** Sample rate after any downconversion. */
     double samplingRateHz;
-    uint32_t bandwidthHz;
+    double bandwidthHz;
     /** Software gain. */
-    uint8_t gaindB;
+    double gaindB;
     GMRX_FLAGS flags;
     uint8_t spare[2];
     /** Downconverter ratio in use (default 1). */
@@ -478,17 +575,19 @@ struct GmRxStatus
 enum GMTX_FLAGS : uint8_t
 {
     /** "enabled" in FED ICD terms */
-    GMTXF_ENABLED = 1,
+    GMTXF_ENABLED = 0x01,
     /** it's accepting packets from VITA */
-    GMTXF_STREAMING = 2,
+    GMTXF_STREAMING = 0x02,
     /** Bitmask for GMTXF_TX_* flags */
-    GMTXF_TX_MASK = 12,
-    GMTXF_TX_OFF = 0,
-    GMTXF_TX_WAITING = 4,
-    GMTXF_TX_ON = 8,
-    GMTXF_TX_STOPPED = 12,
-    /** At some point since the stream was activated, the Tx fifo ran dry. */
-    GMTXF_UNDERRUN = 16,
+    GMTXF_TX_MASK = 0x0C,
+    GMTXF_TX_OFF = 0x00,
+    GMTXF_TX_WAITING = 0x04,
+    GMTXF_TX_ON = 0x08,
+    GMTXF_TX_STOPPED = 0x0C,
+    /** At some point since the last status update the TX FIFO was unexpectedly empty. */
+    GMTXF_UNDERFLOW = 0x10,
+    /** At some point since the last status update a VITA packet was dropped due to the TX FIFO being full. */
+    GMTXF_OVERFLOW = 0x20,
 };
 
 struct GmTxStatus
@@ -498,9 +597,9 @@ struct GmTxStatus
     /** Sample rate before any upconversion. */
     double samplingRateHz;
     /** 3dB bandwidth. */
-    uint32_t bandwidthHz;
+    double bandwidthHz;
     /** Transmit power. */
-    uint32_t txPowerdB;
+    double txPowerdB;
     /** # samples empty in Tx Fifo. */
     uint32_t fifoSpace;
     GMTX_FLAGS flags;
@@ -539,11 +638,11 @@ struct GnssStatus
 struct HwStatus
 {
     /** DC power input voltage * 100 */
-    uint16_t pwrCentiVolts;
+    double pwrVolts;
     /** DC power input current * 100 */
-    uint16_t pwrCentiAmps;
+    double pwrAmps;
     /** Array of temperature sensors in degrees C */
-    int8_t tempC[4];
+    double tempC[4];
 };
 
 struct GmStatus
@@ -552,6 +651,8 @@ struct GmStatus
     GmRxStatus rxStatus[gmMaxRxChannels]; 
     GnssStatus gnssStatus;
     HwStatus hwStatus;
+    /** The SDR's current time, according to the epoch provided in GmInfo::flags. */
+    uint64_t timestampNanoseconds;
 };
 
 
@@ -564,6 +665,30 @@ struct IndStatus
 {
     MsgHdr hdr;
     GmStatus status;
+    IndStatus() : 
+        hdr(IND_STATUS)
+    {};
+    IndStatus(GmStatus &currentStatus) :
+        hdr(IND_STATUS),
+        status(currentStatus)
+    {};
+};
+
+/**
+ * RSP_GPIO
+ *
+ * Returns the configuration and value of the SDR GPIO.
+ */
+struct RspGpio
+{
+    MsgHdr hdr;
+    /** The sequence number of the command being acked. */
+    uint8_t sequenceNumberAck;
+    /** Bitfield of directions (0 = input, 1 = output) configured on GPIOs. */
+    uint32_t direction;
+    /** Bitfield of values (0 = low, 1 = high) read on GPIOs. */
+    uint32_t value;
+    RspGpio(uint8_t seq = 0, uint32_t dir = 0, uint32_t val = 0) : hdr(RSP_GPIO), sequenceNumberAck(seq), direction(dir), value(val) {};
 };
 
 enum RSP_ACK_RESULT : uint8_t
@@ -584,6 +709,11 @@ enum RSP_ACK_RESULT : uint8_t
     /** The channel was invalid. */
     RSP_ACK_RESULT_BAD_CHANNEL = 0x82,
 
+    /** Rejected because protocolVersionMajor in the packet was too low. */
+    RSP_ACK_PROTOCOL_VER_TOO_LOW = 0x83,
+    /** Rejected because protocolVersionMajor in the packet was too high. */
+    RSP_ACK_PROTOCOL_VER_TOO_HIGH = 0x84,
+
     /** No response was received. Internal value used by VITA.cpp, not expected to be generated by the SDR. */
     RSP_ACK_RESULT_TIMEOUT = 0xFF,
 };
@@ -602,6 +732,12 @@ struct RspAck
     uint8_t sequenceNumberAck;
     /** The outcome of the command. */
     RSP_ACK_RESULT result;
+    RspAck(RSP_ACK_RESULT thisCmdResult = RSP_ACK_RESULT_OK, PktId cmdPacketId = CMD_GET_INFO, uint8_t cmdSeqNo = 0) :
+        hdr(RSP_ACK), 
+        pktIdAck(cmdPacketId), 
+        sequenceNumberAck(cmdSeqNo), 
+        result(thisCmdResult) 
+    {};
 };
 
 #pragma pack(pop)

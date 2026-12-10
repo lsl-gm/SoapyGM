@@ -42,7 +42,8 @@ SOAPY_SDR_MODULE_UTIL(
         "SoapyLogger.cpp"
         "VITA.cpp"
         "VITARxFifo.cpp"
-    VERSION "1.0.0"
+        "VITATxFifo.cpp"
+    VERSION "2.0.0"
 )
 
 # C++23 is required

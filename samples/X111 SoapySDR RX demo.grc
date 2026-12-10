@@ -33,28 +33,28 @@ options:
     state: enabled
 
 blocks:
-- name: chan0Frequency
+- name: Bandwidth
   id: variable
   parameters:
-    comment: Sets the centre frequency of channel 0.
+    comment: Automatically changed based on sample rate. Minimum is 200kHz.
+    value: max(0.8*samp_rate, 200000)
+  states:
+    bus_sink: false
+    bus_source: false
+    bus_structure: null
+    coordinate: [672, 168.0]
+    rotation: 0
+    state: enabled
+- name: Frequency
+  id: variable
+  parameters:
+    comment: Sets the centre frequency of both channels.
     value: 700*1e6
   states:
     bus_sink: false
     bus_source: false
     bus_structure: null
     coordinate: [384, 168.0]
-    rotation: 0
-    state: enabled
-- name: chan1Frequency
-  id: variable
-  parameters:
-    comment: Sets the centre frequency of channel 1.
-    value: 800*1e6
-  states:
-    bus_sink: false
-    bus_source: false
-    bus_structure: null
-    coordinate: [672, 168.0]
     rotation: 0
     state: enabled
 - name: samp_rate
@@ -150,7 +150,7 @@ blocks:
     color9: '"dark green"'
     comment: ''
     ctrlpanel: 'False'
-    fc: chan0Frequency
+    fc: Frequency
     fftsize: '1024'
     freqhalf: 'True'
     grid: 'False'
@@ -231,7 +231,7 @@ blocks:
     color9: '"dark green"'
     comment: ''
     ctrlpanel: 'False'
-    fc: chan1Frequency
+    fc: Frequency
     fftsize: '1024'
     freqhalf: 'True'
     grid: 'False'
@@ -406,7 +406,7 @@ blocks:
     color8: '0'
     color9: '0'
     comment: ''
-    fc: chan0Frequency
+    fc: Frequency
     fftsize: '1024'
     freqhalf: 'True'
     grid: 'False'
@@ -467,7 +467,7 @@ blocks:
     color8: '0'
     color9: '0'
     comment: ''
-    fc: chan1Frequency
+    fc: Frequency
     fftsize: '1024'
     freqhalf: 'True'
     grid: 'False'
@@ -509,10 +509,10 @@ blocks:
     alias: ''
     antenna0: RX
     antenna1: ''
-    bandwidth0: samp_rate*0.8
-    bandwidth1: samp_rate*0.8
-    center_freq0: chan0Frequency
-    center_freq1: chan1Frequency
+    bandwidth0: Bandwidth
+    bandwidth1: Bandwidth
+    center_freq0: Frequency
+    center_freq1: Frequency
     comment: ''
     dc_offset0: '0'
     dc_offset1: '0'

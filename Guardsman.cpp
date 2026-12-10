@@ -1,4 +1,4 @@
-/*
+/**
  * @copyright Copyright (c) 2026 Landguard Systems Limited
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -182,7 +182,33 @@ Guardsman::Guardsman(const SoapySDR::Kwargs& args)
         }
     }
 
-    mVitaIf = std::make_unique<VITA>(sdrIpAddr, sdrPort, localIpAddr, localPort, timeout, rcvbuf);
+    auto statusInterval = VITA::STATUS_INTERVAL;
+    {
+        const auto statusIntervalIt = args.find(kArgStatusInterval);
+        if (statusIntervalIt != args.end())
+        {
+            statusInterval = decltype(statusInterval)(SoapySDR::StringToSetting<decltype(statusInterval)::rep>(statusIntervalIt->second));
+        }
+    }
+
+    auto keepaliveInterval = VITA::KEEPALIVE_INTERVAL;
+    {
+        const auto keepaliveIntervalIt = args.find(kArgKeepaliveInterval);
+        if (keepaliveIntervalIt != args.end())
+        {
+            keepaliveInterval = decltype(keepaliveInterval)(SoapySDR::StringToSetting<decltype(keepaliveInterval)::rep>(keepaliveIntervalIt->second));
+        }
+    }
+
+    mVitaIf = std::make_unique<VITA>(
+        sdrIpAddr,
+        sdrPort,
+        localIpAddr,
+        localPort,
+        timeout,
+        statusInterval,
+        keepaliveInterval,
+        rcvbuf);
 
     // We need the main Info message and all the subsequent ChannelInfo messages
     const VITA::GmInfo* gmi;
@@ -225,23 +251,22 @@ Guardsman::Guardsman(const SoapySDR::Kwargs& args)
     fails = 0;
     while (txMask || rxMask)
     {
-        std::this_thread::sleep_for(5ms);        
-        gmi = mVitaIf->getGmInfo();
+        std::this_thread::sleep_for(50ms);        
         for (uint8_t ch = 0; txMask && ch < gmi->general.numTxChannels; ch++)
         {
-            if (gmi->txChannels[ch].maxFrequencyHz)     // is 0 until initialised
+            if (mVitaIf->getTxChannelInfo(ch).frequencyMinMax.first)     // is 0 until initialised
             {
                 txMask &= ~(1 << ch);
             }
         }
         for (uint8_t ch = 0; rxMask && ch < gmi->general.numRxChannels; ch++)
         {
-            if (gmi->rxChannels[ch].maxFrequencyHz)
+            if (mVitaIf->getRxChannelInfo(ch).frequencyMinMax.first)
             {
                 rxMask &= ~(1 << ch);
             }
         }
-        if (++fails > 500)
+        if (++fails > 50)
         {
             throw std::runtime_error("Failed to get channel info");
         }
@@ -249,10 +274,10 @@ Guardsman::Guardsman(const SoapySDR::Kwargs& args)
     Logger::log(LOG_LEVEL_INFO, "GM channels received");
 
     // and kick off the regular status reporting. 
-    // While nothing much is happening, it can go slowly (100ms)
-    CmdGetStatus cgs(100ms);
+    CmdGetStatus cgs(statusInterval);
     cgs.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
     VITA::throwIfError(mVitaIf->sendControlMessage(&cgs, sizeof(cgs), false));
+
     Logger::log(LOG_LEVEL_NOTICE, "GM connected");
 }
 
@@ -307,6 +332,7 @@ std::vector<std::string> Guardsman::getStreamFormats(const int direction, const 
     if (checkChNum(direction, channel))
     {
         v.push_back(SOAPY_SDR_CS16);
+        v.push_back(SOAPY_SDR_CF32);
     }
     return v;
 }
@@ -330,8 +356,34 @@ SoapySDR::ArgInfoList Guardsman::getStreamArgsInfo(const int direction, const si
 
     if (direction == SOAPY_SDR_TX)
     {
-        // FUTURE: TX support
-        return args;
+        arg = {};
+        arg.key = kTxStreamArgTxSampleBuffer;
+        arg.value = SoapySDR::SettingToString(kTxStreamArgTxSampleBufferDefault);
+        arg.name = "TX stream buffer size";
+        arg.description = "The size of the local transmit buffer for each channel, in samples";
+        arg.type = SoapySDR::ArgInfo::INT;
+        arg.units = "samples";
+        arg.description = "This controls the buffer size within this driver.";
+        args.push_back(arg);
+
+        arg = {};
+        arg.key = kTxStreamArgTxFifoDurationTarget;
+        arg.value = SoapySDR::SettingToString(kTxStreamArgTxFifoDurationTargetDefault);
+        arg.name = "Target SDR TX FIFO utilisation, in milliseconds";
+        arg.type = SoapySDR::ArgInfo::INT;
+        arg.units = "milliseconds";
+        arg.description = "The driver will aim to keep this much data buffered in the SDR's FIFO. This should be at least twice the status update interval (by default 100ms) to ensure the FIFO does not underflow on timed transmissions.";
+        args.push_back(arg);
+
+        arg = {};
+        arg.key = kTxStreamArgTxFifoLimit;
+        arg.value = SoapySDR::SettingToString(kTxStreamArgTxFifoLimitDefault);
+        arg.name = "Maximum SDR TX FIFO utilisation, as a percentage of the FIFO size (1.0 = 100%)";
+        arg.type = SoapySDR::ArgInfo::FLOAT;
+        arg.range = SoapySDR::Range(0.0, 1.0);
+        arg.units = "percentage";
+        arg.description = "The driver will aim to use no more than this proportion of the SDR's TX FIFO. This should not be too close to 100% otherwise the TX FIFO may overflow.";
+        args.push_back(arg);
     }
     else
     {
@@ -339,9 +391,10 @@ SoapySDR::ArgInfoList Guardsman::getStreamArgsInfo(const int direction, const si
         arg.key = kRxStreamArgRxSampleBuffer;
         arg.value = SoapySDR::SettingToString(kRxStreamArgRxSampleBufferDefault);
         arg.name = "RX stream buffer size";
-        arg.description = "The size of the receive stream buffer for each channel";
+        arg.description = "The size of the local receive buffer for each channel, in samples";
         arg.type = SoapySDR::ArgInfo::INT;
         arg.units = "samples";
+        arg.description = "This controls the buffer size within this driver.";
         args.push_back(arg);
     }
 
@@ -352,13 +405,20 @@ SoapySDR::Stream* Guardsman::setupStream(const int direction, const std::string&
 {
     SoapySDR::Stream* s = nullptr;
 
-    // Check requested format is supported
-    if (format != SOAPY_SDR_CS16)
+    SampleType sampleType{};
+    if (format == SOAPY_SDR_CS16)
+    {
+        sampleType = SampleType::CS16;
+    }
+    else if (format == SOAPY_SDR_CF32)
+    {
+        sampleType = SampleType::CF32;
+    }
+    else
     {
         Logger::logf(LOG_LEVEL_ERROR, "Unsupported format %s", format.c_str());
         return nullptr;
     }
-    // FUTURE: consider handling other formats
 
     // Check requested channels actually exist
     uint8_t channelMask = 0;
@@ -372,14 +432,6 @@ SoapySDR::Stream* Guardsman::setupStream(const int direction, const std::string&
         channelMask = channelMask | (1 << channel);
     }
 
-    // The initial SDR release only supports enabling all channels
-    auto numRxChannels = mVitaIf->getGmInfo()->general.numRxChannels;
-    if (std::popcount(channelMask) != mVitaIf->getGmInfo()->general.numRxChannels)
-    {
-        Logger::logf(LOG_LEVEL_ERROR, "Enabling less than %u channels is not supported", numRxChannels);
-        return nullptr;
-    }
-
     // Prepare for streaming
     if (direction == SOAPY_SDR_RX)
     {
@@ -387,18 +439,44 @@ SoapySDR::Stream* Guardsman::setupStream(const int direction, const std::string&
         auto rxStreamBufferSizeIt = args.find(kRxStreamArgRxSampleBuffer);
         if (rxStreamBufferSizeIt != args.end())
         {
-            rxStreamBufferSize = SoapySDR::StringToSetting<uint32_t>(rxStreamBufferSizeIt->second);
+            rxStreamBufferSize = SoapySDR::StringToSetting<decltype(rxStreamBufferSize)>(rxStreamBufferSizeIt->second);
         }
 
-        s = (SoapySDR::Stream*)(mVitaIf->setupRxStream(channelMask, rxStreamBufferSize));
+        s = reinterpret_cast<SoapySDR::Stream*>(mVitaIf->setupRxStream(sampleType, channelMask, rxStreamBufferSize));
 
         Logger::log(LOG_LEVEL_NOTICE, "RX stream initialised");
     }
     else
     {
-        // FUTURE: TX support
-        Logger::logf(LOG_LEVEL_ERROR, "TX not implemented");
-        return nullptr;
+        uint32_t txSampleBuffer = kTxStreamArgTxSampleBufferDefault;
+        auto txSampleBufferIt = args.find(kTxStreamArgTxSampleBuffer);
+        if (txSampleBufferIt != args.end())
+        {
+            txSampleBuffer = SoapySDR::StringToSetting<decltype(txSampleBuffer)>(txSampleBufferIt->second);
+        }
+
+        auto txFifoDurationTarget = std::chrono::milliseconds(kTxStreamArgTxFifoDurationTargetDefault);
+        auto txFifoDurationTargetIt = args.find(kTxStreamArgTxFifoDurationTarget);
+        if (txFifoDurationTargetIt != args.end())
+        {
+            txFifoDurationTarget = decltype(txFifoDurationTarget)(SoapySDR::StringToSetting<decltype(txFifoDurationTarget)::rep>(txFifoDurationTargetIt->second));
+        }
+
+        double txFifoLimit = kTxStreamArgTxFifoLimitDefault;
+        auto txFifoLimitIt = args.find(kTxStreamArgTxFifoLimit);
+        if (txFifoLimitIt != args.end())
+        {
+            txFifoLimit = SoapySDR::StringToSetting<decltype(txFifoLimit)>(txFifoLimitIt->second);
+        }
+
+        s = reinterpret_cast<SoapySDR::Stream*>(mVitaIf->setupTxStream(
+            sampleType,
+            channelMask,
+            txSampleBuffer,
+            txFifoDurationTarget,
+            txFifoLimit));
+
+        Logger::log(LOG_LEVEL_NOTICE, "TX stream initialised");
     }
 
     return s;
@@ -406,7 +484,7 @@ SoapySDR::Stream* Guardsman::setupStream(const int direction, const std::string&
 
 void Guardsman::closeStream(SoapySDR::Stream* stream)
 {
-    mVitaIf->closeStream(stream);
+    mVitaIf->closeStream(reinterpret_cast<intptr_t>(stream));
     Logger::log(LOG_LEVEL_NOTICE, "Stream closed");
 }
 
@@ -416,39 +494,44 @@ size_t Guardsman::getStreamMTU(SoapySDR::Stream* stream) const
     return size_t(VITA::BLOCK_SAMPLES);     // if there are multiple antennas in a stream (L610) this may be wrong. Check.
 }
 
-/*
-   * The timeNs is only valid when the flags have SOAPY_SDR_HAS_TIME.
-     * The numElems count can be used to request a finite burst size.
-     * The SOAPY_SDR_END_BURST flag can signal end on the finite burst.
-     * Not all implementations will support the full range of options.
-     * In this case, the implementation returns SOAPY_SDR_NOT_SUPPORTED.
-     * 
-     * numElems is the number of individual samples (which may be part of an array sample)
-     * We will support time and end_burst only for Tx.
-*/
 int Guardsman::activateStream(SoapySDR::Stream* stream, const int flags, long long timeNs, size_t numElems)
 {
     timeNs = (flags & SOAPY_SDR_HAS_TIME) ? timeNs : 0;
     numElems = (flags & SOAPY_SDR_END_BURST) ? numElems : 0;
-    bool f = mVitaIf->activateStream(stream, timeNs, numElems);
-    if (f)
+    VITAErrors result = mVitaIf->activateStream(reinterpret_cast<intptr_t>(stream), timeNs, numElems);
+    if (result == VITAErrors::VErrOk)
     {
         Logger::log(LOG_LEVEL_NOTICE, "Stream activated");
     }
-    return f ? 0 : SOAPY_SDR_NOT_SUPPORTED;
+    return result;
 }
 
 int Guardsman::deactivateStream(SoapySDR::Stream* stream, const int flags, long long timeNs)
 {
     timeNs = (flags & SOAPY_SDR_HAS_TIME) ? timeNs : 0;
-    mVitaIf->deactivateStream(stream, timeNs);
+    mVitaIf->deactivateStream(reinterpret_cast<intptr_t>(stream), timeNs);
     Logger::log(LOG_LEVEL_NOTICE, "Stream deactivated");
     return 0;
 }
 
 int Guardsman::readStream(SoapySDR::Stream* stream, void* const* buffs, const size_t numElems, int& flags, long long& timeNs, const long timeoutUs)
 {    
-    return mVitaIf->readRxStream(stream, buffs, numElems, flags, timeNs, std::chrono::microseconds(timeoutUs));
+    return mVitaIf->readRxStream(reinterpret_cast<intptr_t>(stream), buffs, numElems, flags, timeNs, std::chrono::microseconds(timeoutUs));
+}
+
+int Guardsman::writeStream(SoapySDR::Stream* stream, const void* const* buffs, const size_t numElems, int& flags, const long long timeNs, const long timeoutUs)
+{
+    return mVitaIf->writeTxStream(reinterpret_cast<intptr_t>(stream), buffs, numElems, flags, timeNs, std::chrono::microseconds(timeoutUs));
+}
+
+int Guardsman::readStreamStatus(SoapySDR::Stream* stream, size_t& chanMask, int& flags, long long& timeNs, const long timeoutUs)
+{
+    flags = 0;
+    timeNs = 0;
+
+    uint8_t chanMaskVita = 0;
+    return mVitaIf->readStreamStatus(reinterpret_cast<intptr_t>(stream), chanMaskVita, std::chrono::microseconds(timeoutUs));
+    chanMask = chanMaskVita;
 }
 
 
@@ -461,15 +544,7 @@ std::vector<std::string> Guardsman::listGains(const int direction, const size_t 
         throw std::out_of_range("Channel doesn't exist");
     }
 
-    if (direction == SOAPY_SDR_TX)
-    {
-        // FUTURE: TX support
-        return {};
-    }
-    else
-    {
-        return { "PA" };
-    }
+    return { "PA" };
 }
 
 bool Guardsman::hasGainMode(const int direction, const size_t channel) const
@@ -511,13 +586,13 @@ void Guardsman::setGain(const int direction, const size_t channel, const double 
     {
         if (direction == SOAPY_SDR_RX)
         {
-            CmdSetRxGain csrg(channel, uint8_t(value));
+            CmdSetRxGain csrg(channel, value);
             csrg.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
             VITA::throwIfError(mVitaIf->sendControlMessage(&csrg, sizeof(csrg), false));
         }
         else
         {
-            CmdSetTxPower cstp(channel, uint8_t(value));
+            CmdSetTxPower cstp(channel, value);
             cstp.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
             VITA::throwIfError(mVitaIf->sendControlMessage(&cstp, sizeof(cstp), false));
         }
@@ -561,9 +636,16 @@ SoapySDR::Range Guardsman::getGainRange(const int direction, const size_t channe
 {
     if (checkChNum(direction, channel))
     {
-        const VITA::GmInfo* gmi = mVitaIf->getGmInfo();
-        auto ci = (direction == SOAPY_SDR_RX) ? &gmi->rxChannels[channel] : &gmi->txChannels[channel];
-        return SoapySDR::Range(ci->minGaindB, ci->maxGaindB);
+        if (direction == SOAPY_SDR_RX)
+        {
+            auto& channelInfo = mVitaIf->getRxChannelInfo(channel);
+            return makeRange(channelInfo.gainMinMax);
+        }
+        else
+        {
+            auto& channelInfo = mVitaIf->getTxChannelInfo(channel);
+            return makeRange(channelInfo.gainMinMax);
+        }
     }
     return SoapySDR::Range();
 }
@@ -622,15 +704,7 @@ std::vector<std::string> Guardsman::listFrequencies(const int direction, const s
         throw std::out_of_range("Channel doesn't exist");
     }
 
-    if (direction == SOAPY_SDR_TX)
-    {
-        // FUTURE: TX support
-        return {};
-    }
-    else
-    {
-        return { "RF" };
-    }
+    return { "RF" };
 }
 
 SoapySDR::RangeList Guardsman::getFrequencyRange(const int direction, const size_t channel) const
@@ -638,9 +712,16 @@ SoapySDR::RangeList Guardsman::getFrequencyRange(const int direction, const size
     auto r = SoapySDR::RangeList();
     if (checkChNum(direction, channel))
     {
-        const VITA::GmInfo* gmi = mVitaIf->getGmInfo();
-        auto ci = (direction == SOAPY_SDR_RX) ? &gmi->rxChannels[channel] : &gmi->txChannels[channel];
-        r.push_back(SoapySDR::Range(ci->minFrequencyHz, ci->maxFrequencyHz));
+        if (direction == SOAPY_SDR_RX)
+        {
+            auto& channelInfo = mVitaIf->getRxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.frequencyMinMax));
+        }
+        else
+        {
+            auto& channelInfo = mVitaIf->getTxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.frequencyMinMax));
+        }
     }
     return r;
 }
@@ -658,9 +739,7 @@ void Guardsman::setSampleRate(const int direction, const size_t channel, const d
     if (checkChNum(direction, channel))
     {
         Logger::logf(LOG_LEVEL_INFO, "Set direction %i chan %lu to rate %f", direction, channel, rate);
-        CmdSetSRate cssr(direction == SOAPY_SDR_RX ? DIR_RX : DIR_TX, channel, rate);
-        cssr.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
-        VITA::throwIfError(mVitaIf->sendControlMessage(&cssr, sizeof(cssr), false));
+        mVitaIf->updateSampleRate(direction == SOAPY_SDR_RX ? DIR_RX : DIR_TX, channel, rate);
     }
     else
     {
@@ -684,9 +763,16 @@ SoapySDR::RangeList Guardsman::getSampleRateRange(const int direction, const siz
     auto r = SoapySDR::RangeList();
     if (checkChNum(direction, channel))
     {
-        const VITA::GmInfo* gmi = mVitaIf->getGmInfo();
-        auto ci = (direction == SOAPY_SDR_RX) ? &gmi->rxChannels[channel] : &gmi->txChannels[channel];
-        r.push_back(SoapySDR::Range(ci->minSamplingRateHz, ci->maxSamplingRateHz));
+        if (direction == SOAPY_SDR_RX)
+        {
+            auto& channelInfo = mVitaIf->getRxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.sampleRateMinMax));
+        }
+        else
+        {
+            auto& channelInfo = mVitaIf->getTxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.sampleRateMinMax));
+        }
     }
     return r;
 }
@@ -697,7 +783,7 @@ void Guardsman::setBandwidth(const int direction, const size_t channel, const do
 {
     if (checkChNum(direction, channel))
     {
-        CmdSetBW csbw(direction == SOAPY_SDR_RX ? DIR_RX : DIR_TX, channel, uint32_t(bw));
+        CmdSetBW csbw(direction == SOAPY_SDR_RX ? DIR_RX : DIR_TX, channel, bw);
         csbw.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
         VITA::throwIfError(mVitaIf->sendControlMessage(&csbw, sizeof(csbw), false));
     }
@@ -722,9 +808,16 @@ SoapySDR::RangeList Guardsman::getBandwidthRange(const int direction, const size
     auto r = SoapySDR::RangeList();
     if (checkChNum(direction, channel))
     {
-        const VITA::GmInfo* gmi = mVitaIf->getGmInfo();
-        auto ci = (direction == SOAPY_SDR_RX) ? &gmi->rxChannels[channel] : &gmi->txChannels[channel];
-        r.push_back(SoapySDR::Range(ci->minBandwidthHz, ci->maxBandwidthHz));
+        if (direction == SOAPY_SDR_RX)
+        {
+            auto& channelInfo = mVitaIf->getRxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.bandwidthMinMax));
+        }
+        else
+        {
+            auto& channelInfo = mVitaIf->getTxChannelInfo(channel);
+            r.push_back(makeRange(channelInfo.bandwidthMinMax));
+        }
     }
     return r;
 }
@@ -734,26 +827,70 @@ SoapySDR::RangeList Guardsman::getBandwidthRange(const int direction, const size
 
 std::vector<std::string> Guardsman::listTimeSources(void) const
 {
-    return std::vector<std::string>({"GNSS"});
+    // We only support one time source so return that
+    return std::vector<std::string>({getTimeSource()});
 }
 
 std::string Guardsman::getTimeSource(void) const
 {
-    return "GNSS";
+    // Use SDR static info as we don't support changing time source
+    switch (mVitaIf->getGmInfo()->general.flags & GMINFO_FLAG_TIME_MASK)
+    {
+    case GMINFO_FLAG_TIME_UNK:
+    default:
+        return kTimeUnspecified;
+    case GMINFO_FLAG_TIME_UTC:
+        return kTimeUtc;
+    case GMINFO_FLAG_TIME_GPS:
+        return kTimeGps;
+    }
 }
 
 bool Guardsman::hasHardwareTime(const std::string& what) const
 {
-    (void)what;
-    return true;
+    if (what == kTimeUnspecified)
+    {
+        // Optional "what" parameter not provided so answer "yes"
+        return true;
+    }
+    else
+    {
+        // We only support one time source so test against that
+        return what == getTimeSource();
+    }
 }
 
 long long Guardsman::getHardwareTime(const std::string& what) const
 {
-    (void)what;
-    return mVitaIf->getTimestampLastPacket();
+    if (hasHardwareTime(what))
+    {
+        return mVitaIf->getSdrTime();
+    }
+    else
+    {
+        // This is the default behaviour in SoapySDR::Device
+        return 0;
+    }
 }
 
+void Guardsman::setHardwareTime(const long long timeNs, const std::string& what)
+{
+    if (hasHardwareTime(what))
+    {
+        CmdSetTime cmd = {};
+        cmd.timestampNanoseconds = timeNs;
+        cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+        VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+    }
+    else if (what == kTimeCommand)
+    {
+        throw std::out_of_range("Timestamped commands are not supported");
+    }
+    else
+    {
+        throw std::out_of_range("Configuring the specified time source is not supported");
+    }
+}
 
 SoapySDR::ArgInfoList Guardsman::getSettingInfo(const int direction, const size_t channel) const
 {
@@ -766,11 +903,27 @@ SoapySDR::ArgInfoList Guardsman::getSettingInfo(const int direction, const size_
 
     if (direction == SOAPY_SDR_TX)
     {
-        // FUTURE: add TX per-channel settings
+        auto& channelInfo = mVitaIf->getTxChannelInfo(channel);
+
+        SoapySDR::ArgInfo arg{};
+        arg.key = "ucratio";
+        arg.value = SoapySDR::SettingToString(1);
+        arg.name = "Up-conversion ratio";
+        arg.type = SoapySDR::ArgInfo::INT;
+        arg.range = makeRange(channelInfo.upconverterRatioMinMax);
+        args.push_back(arg);
     }
     else
     {
-        // FUTURE: add RX per-channel settings
+        auto& channelInfo = mVitaIf->getRxChannelInfo(channel);
+
+        SoapySDR::ArgInfo arg{};
+        arg.key = "dcratio";
+        arg.value = SoapySDR::SettingToString(1);
+        arg.name = "Down-conversion ratio";
+        arg.type = SoapySDR::ArgInfo::INT;
+        arg.range = makeRange(channelInfo.downconverterRatioMinMax);
+        args.push_back(arg);
     }
     return args;
 }
@@ -784,13 +937,29 @@ void Guardsman::writeSetting(const int direction, const size_t channel, const st
 
     if (direction == SOAPY_SDR_TX)
     {
-        // FUTURE: add TX per-channel settings
-        throw std::out_of_range("Setting doesn't exist");
+        if (key == "ucratio")
+        {
+            CmdSetDcRatio cmd(DIR_TX, channel, SoapySDR::StringToSetting<uint16_t>(value));
+            cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+            VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+        }
+        else
+        {
+            throw std::out_of_range("Setting doesn't exist");
+        }
     }
     else
     {
-        // FUTURE: add RX per-channel settings
-        throw std::out_of_range("Setting doesn't exist");
+        if (key == "dcratio")
+        {
+            CmdSetDcRatio cmd(DIR_RX, channel, SoapySDR::StringToSetting<uint16_t>(value));
+            cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+            VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+        }
+        else
+        {
+            throw std::out_of_range("Setting doesn't exist");
+        }
     }
 }
 
@@ -803,14 +972,160 @@ std::string Guardsman::readSetting(const int direction, const size_t channel, co
 
     if (direction == SOAPY_SDR_TX)
     {
-        // FUTURE: add TX per-channel settings
-        throw std::out_of_range("Setting doesn't exist");
+        if (key == "ucratio")
+        {
+            const GmStatus* gms = mVitaIf->getGmStatus();
+            return SoapySDR::SettingToString(gms->txStatus[channel].ucRatio);
+        }
+        else
+        {
+            throw std::out_of_range("Setting doesn't exist");
+        }
     }
     else
     {
-        // FUTURE: add RX per-channel settings
-        throw std::out_of_range("Setting doesn't exist");
+        if (key == "dcratio")
+        {
+            const GmStatus* gms = mVitaIf->getGmStatus();
+            return SoapySDR::SettingToString(gms->rxStatus[channel].dcRatio);
+        }
+        else
+        {
+            throw std::out_of_range("Setting doesn't exist");
+        }
     }
+}
+
+std::vector<std::string> Guardsman::listGPIOBanks(void) const
+{
+    if (mVitaIf->getGmInfo()->general.gpioCount > 0)
+    {
+        return { kGpioBank };
+    }
+    else
+    {
+        return {};
+    }
+}
+
+void Guardsman::writeGPIO(const std::string& bank, const unsigned value)
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    // Modify all GPIOs
+    unsigned mask = (1ULL << gpioCount) - 1;
+    writeGPIO(bank, value, mask);
+}
+
+void Guardsman::writeGPIO(const std::string& bank, const unsigned value, const unsigned mask)
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    if (gpioCount == 0)
+    {
+        throw std::out_of_range("GPIO not supported on this device");
+    }
+    if (bank != kGpioBank)
+    {
+        throw std::out_of_range("GPIO bank not present");
+    }
+    if ((std::bit_width(value) > gpioCount) || (std::bit_width(mask) > gpioCount))
+    {
+        throw std::out_of_range("GPIO out of range");
+    }
+
+    CmdGpio cmd;
+    cmd.direction = 0;
+    cmd.directionMask = 0;
+    cmd.value = value;
+    cmd.valueMask = mask;
+    cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+    VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+}
+
+unsigned Guardsman::readGPIO(const std::string& bank) const
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    if (gpioCount == 0)
+    {
+        throw std::out_of_range("GPIO not supported on this device");
+    }
+    if (bank != kGpioBank)
+    {
+        throw std::out_of_range("GPIO bank not present");
+    }
+
+    CmdGpio cmd;
+    cmd.direction = 0;
+    cmd.directionMask = 0;
+    cmd.value = 0;
+    cmd.valueMask = 0;
+    cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+    VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+
+    RspGpio rsp = *mVitaIf->getRspGpio();
+    return rsp.value;
+}
+
+void Guardsman::writeGPIODir(const std::string& bank, const unsigned dir)
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    // Modify all GPIOs
+    unsigned mask = (1ULL << gpioCount) - 1;
+    writeGPIODir(bank, dir, mask);
+}
+
+void Guardsman::writeGPIODir(const std::string& bank, const unsigned dir, const unsigned mask)
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    if (gpioCount == 0)
+    {
+        throw std::out_of_range("GPIO not supported on this device");
+    }
+    if (bank != kGpioBank)
+    {
+        throw std::out_of_range("GPIO bank not present");
+    }
+    if ((std::bit_width(dir) > gpioCount) || (std::bit_width(mask) > gpioCount))
+    {
+        throw std::out_of_range("GPIO out of range");
+    }
+
+    CmdGpio cmd;
+    cmd.direction = dir;
+    cmd.directionMask = mask;
+    cmd.value = 0;
+    cmd.valueMask = 0;
+    cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+    VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+}
+
+unsigned Guardsman::readGPIODir(const std::string& bank) const
+{
+    uint8_t gpioCount = mVitaIf->getGmInfo()->general.gpioCount;
+
+    if (gpioCount == 0)
+    {
+        throw std::out_of_range("GPIO not supported on this device");
+    }
+    if (bank != kGpioBank)
+    {
+        throw std::out_of_range("GPIO bank not present");
+    }
+
+    CmdGpio cmd;
+    cmd.direction = 0;
+    cmd.directionMask = 0;
+    cmd.value = 0;
+    cmd.valueMask = 0;
+    cmd.hdr.sequenceNumber = mVitaIf->getControlMessageNextSequence();
+    VITA::throwIfError(mVitaIf->sendControlMessage(&cmd, sizeof(cmd), false));
+
+    RspGpio rsp = *mVitaIf->getRspGpio();
+    return rsp.direction;
 }
 
 // verify that this channel exists in this direction

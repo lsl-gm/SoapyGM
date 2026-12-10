@@ -27,11 +27,11 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
-typedef int SOCKET;
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +39,7 @@ typedef int SOCKET;
 
 #include "GmSdrMsg.h"
 #include "VITARxFifo.h"
+#include "VITATxFifo.h"
 #include "VITATypes.h"
 
 typedef std::lock_guard<std::mutex> Lock;
@@ -53,9 +54,37 @@ public:
     struct GmInfo
     {
         GmInfoGeneral general;
-        ChanInfoInternal txChannels[gmMaxTxChannels];
-        ChanInfoInternal rxChannels[gmMaxRxChannels];
     }; 
+
+    struct RxChannelInfo
+    {
+        /** Min/max frequency, in Hz. */
+        std::pair<double, double> frequencyMinMax;
+        /** Min/max bandwidth, in Hz. */
+        std::pair<double, double> bandwidthMinMax;
+        /** Min/max sample rate, in Hz. */
+        std::pair<double, double> sampleRateMinMax;
+        /** Min/max gain, in dB. */
+        std::pair<double, double> gainMinMax;
+        /** Max down-conversion ratio. */
+        std::pair<uint16_t, uint16_t> downconverterRatioMinMax;
+    };
+
+    struct TxChannelInfo
+    {
+        /** Min/max frequency, in Hz. */
+        std::pair<double, double> frequencyMinMax;
+        /** Min/max bandwidth, in Hz. */
+        std::pair<double, double> bandwidthMinMax;
+        /** Min/max sample rate, in Hz. */
+        std::pair<double, double> sampleRateMinMax;
+        /** Min/max gain, in dB. */
+        std::pair<double, double> gainMinMax;
+        /** Max up-conversion ratio. */
+        std::pair<uint16_t, uint16_t> upconverterRatioMinMax;
+        /** Size of the SDR's FIFO. */
+        uint32_t fifoCapacity;
+    };
 
 private:
     /** Our control/data socket. */
@@ -77,16 +106,27 @@ private:
     /** Controls the RX thread. */
     std::atomic<bool> mRxRunning;
 
+    /** Interval at which the SDR should send status packets. */
+    std::chrono::milliseconds mStatusInterval;
+    /** Interval at which we send keepalive packets. */
+    std::chrono::milliseconds mKeepaliveInterval;
+
     /** Sends keepalive pings. */
     std::thread mStatusThread; // Sends status pings
     /** Handles all incoming packets (both VITA49 data and control). */
     std::thread mRxThread;
-    /** Number of RX channels within this stream. */
-    uint32_t mRxChannels;
-    /** Buffer for a single RX stream processing some number of channels */
-    VITARxFifo* mRxStream;
 
-    void decodeControlMessage(const in_pktinfo* pktInfo, const MsgHdr* hdr);
+    /** Owning map from stream ID to receive stream. */
+    std::map<uint32_t, VITARxFifo> mRxStreams;
+    /** Owning map from stream ID to transmit stream. */
+    std::map<uint32_t, VITATxFifo> mTxStreams;
+
+    uint32_t getFreeStreamId();
+
+    void decodeControlMessage(const in_pktinfo* pktInfo, const uint8_t* buf, size_t const buflen);
+
+    std::vector<RxChannelInfo> mRxChannelInfo;
+    std::vector<TxChannelInfo> mTxChannelInfo;
 
     // The info and status for the device update in the rx thread but the info is needed in the main thread.
     // So there's a lock mechanism to expose a const cached copy.
@@ -109,6 +149,7 @@ private:
     /** Condition variable for mCommandLastAck */
     std::condition_variable mCommandResponseSignal;
     RspAck mCommandLastAck;
+    RspGpio mCommandLastGpio;
 
     std::chrono::seconds mCommandTimeout = COMMAND_TIMEOUT;
 
@@ -129,29 +170,105 @@ public:
         std::string localIpAddr,
         uint16_t localPort,
         std::chrono::seconds timeout,
+        std::chrono::milliseconds statusInterval,
+        std::chrono::milliseconds keepaliveInterval,
         int rcvbuf);
     ~VITA();
 
     static const uint32_t BLOCK_SAMPLES = 360;   // we expect 360 x IQ16 in a VITA packet
 
+    /** Default command timeout. */
     static constexpr auto COMMAND_TIMEOUT = std::chrono::seconds(1);
+    /** Default interval at which the SDR should send status packets. */
+    static constexpr auto STATUS_INTERVAL = std::chrono::milliseconds(100);
+    /** Default interval at which we send keepalive packets. */
+    static constexpr auto KEEPALIVE_INTERVAL = std::chrono::milliseconds(1000);
 
-    static const uint32_t kBadStream = 99999999;
-    uint32_t streamIndex(const void * s) const;
-    void* setupRxStream(uint8_t channelMask, uint32_t rxBufferSamples);
-    VITAErrors activateStream(void * const stream, TimestampNs timeNs, size_t numElems);
-    VITAErrors deactivateStream(const void * stream, TimestampNs timeNs);
-    bool closeStream(void * stream);
+    /**
+     * Creates a new receive stream and allocates internal buffers.
+     *
+     * @returns the stream ID (which may be for an existing stream)
+     * @throws if the stream could not be created
+     */
+    uint32_t setupRxStream(SampleType sampleType, uint8_t channelMask, uint32_t rxBufferSamples);
 
+    /**
+     * Creates a new transmit stream and allocates internal buffers.
+     * 
+     * @returns the stream ID (which may be for an existing stream)
+     * @throws if the stream could not be created
+     */
+    uint32_t setupTxStream(
+        SampleType sampleType,
+        uint8_t channelMask,
+        uint32_t txBufferSamples,
+        std::chrono::milliseconds txFifoDurationTarget,
+        double txFifoLimit);
+
+    /**
+     * Activates a receive or transmit stream.
+     *
+     * For a receive stream, instructs the SDR to start sending samples.
+     *
+     * For a transmit stream, instructs the SDR to prepare to transmit.
+     */
+    VITAErrors activateStream(uint32_t streamId, TimestampNs timeNs, size_t numElems);
+
+    /**
+     * Deactivates a receive or transmit stream.
+     *
+     * For a receive stream, instructs the SDR to stop sending samples. After this function returns
+     * readRxStream() can be called to consume any samples remaining in the driver's buffer.
+     *
+     * For a transmit stream, this will block until all samples in the driver's buffer have been
+     * sent to the SDR.
+     */
+    VITAErrors deactivateStream(uint32_t streamId, TimestampNs timeNs);
+
+    /**
+     * Closes a receive or transmit stream and frees the internal buffers. The stream must have
+     * been deactivated.
+     *
+     * @returns the stream ID
+     */
+    void closeStream(uint32_t streamId);
+
+    /**
+     * Reads samples from a receive stream.
+     */
     int readRxStream(
-        void * stream,
+        uint32_t streamId,
         void* const* buffs,
         const size_t numElems,
         int& flags,
         TimestampNs& timestampNanoseconds,
         std::chrono::microseconds timeoutMicroseconds);
 
+    /**
+     * Writes samples to a transmit stream.
+     */
+    int writeTxStream(
+        uint32_t streamId,
+        const void* const* buffs,
+        const size_t numElems,
+        int& flags,
+        const TimestampNs timestampNanoseconds,
+        std::chrono::microseconds timeoutMicroseconds);
+
+    /**
+     * Reads the status of a stream, waiting if necessary for status changes.
+     */
+    int readStreamStatus(
+        uint32_t streamId,
+        uint8_t& chanMask,
+        std::chrono::microseconds timeoutMicroseconds);
+
     RSP_ACK_RESULT sendControlMessage(const void* buf, uint32_t buflen, bool noResponse);
+
+    /**
+     * Sets the sample rate for a channel, updating any streams using that channel.
+     */
+    void updateSampleRate(Direction dir, uint32_t channel, double sampleRate);
 
     uint8_t getControlMessageNextSequence();
     
@@ -169,7 +286,13 @@ public:
 
     const VITA::GmInfo* getGmInfo();
     const GmStatus* getGmStatus();
-    uint64_t getTimestampLastPacket();
+    uint64_t getSdrTime();
+
+    const RspGpio* getRspGpio();
+
+    const RxChannelInfo& getRxChannelInfo(size_t channel) const;
+    
+    const TxChannelInfo& getTxChannelInfo(size_t channel) const;
 
     /**
      * If @p result indicates a failure then throws a suitable exception (derived from

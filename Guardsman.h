@@ -1,4 +1,4 @@
-/*
+/**
  * @copyright Copyright (c) 2026 Landguard Systems Limited
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -64,15 +64,17 @@ public:
      * 
      * Optional configuration:
      *  @arg port The UDP port of the Guardsman SDR's control interface (default: 56789).
-     *  @arg rcvbuf The size of the UDP receive buffer, in bytes (default: 16MB).
+     *  @arg rcvbuf The size of the kernel UDP receive buffer, in bytes (default: 16MB).
      *  @arg localipaddr: The local IP address to bind the control/data socket to and to receive
      *      data from the SDR on (default: 0.0.0.0). If set to "0.0.0.0", the driver will
      *      automatically detect the local IP address used.
      *  @arg localport: The local UDP port to bind the control/data socket to and to receive data
      *      from the SDR on (default: 0). If set to 0, the driver will automatically select an
      *      unused port.
-     *  @arg timeout: The timeout for all commands in seconds (default: 1). Each command is retried
+     *  @arg timeout: The timeout for all commands in seconds (default: 1s). Each command is retried
      *      three times.
+     *  @arg statusInterval: The status reporting interval in milliseconds (default: 100ms).
+     *  @arg keepaliveInterval: The keepalive transmit interval in milliseconds (default: 1000ms).
      */
     static SoapySDR::Device* makeGuardsman(
         const SoapySDR::Kwargs& args);
@@ -127,6 +129,19 @@ public:
         SoapySDR::Stream* stream,
         void* const* buffs,
         const size_t numElems,
+        int& flags,
+        long long& timeNs,
+        const long timeoutUs = 100000) override;
+    virtual int writeStream(
+        SoapySDR::Stream* stream,
+        const void* const* buffs,
+        const size_t numElems,
+        int& flags,
+        const long long timeNs,
+        const long timeoutUs = 100000) override;
+    virtual int readStreamStatus(
+        SoapySDR::Stream* stream,
+        size_t& chanMask,
         int& flags,
         long long& timeNs,
         const long timeoutUs = 100000) override;
@@ -230,6 +245,9 @@ public:
         const std::string& what = "") const override;
     virtual long long getHardwareTime(
         const std::string& what = "") const override;
+    virtual void setHardwareTime(
+        const long long timeNs,
+        const std::string& what = "") override;
 
     /* settings API */
     virtual SoapySDR::ArgInfoList getSettingInfo(
@@ -245,6 +263,27 @@ public:
         const size_t channel,
         const std::string& key) const override;
 
+    /* GPIO API */
+    virtual std::vector<std::string> listGPIOBanks(void) const override;
+    virtual void writeGPIO(
+        const std::string& bank,
+        const unsigned value) override;
+    virtual void writeGPIO(
+        const std::string& bank,
+        const unsigned value,
+        const unsigned mask) override;
+    virtual unsigned readGPIO(
+        const std::string& bank) const override;
+    virtual void writeGPIODir(
+        const std::string& bank,
+        const unsigned dir) override;
+    virtual void writeGPIODir(
+        const std::string& bank,
+        const unsigned dir,
+        const unsigned mask) override;
+    virtual unsigned readGPIODir(
+        const std::string& bank) const override;
+
 private:
     std::unique_ptr<VITA> mVitaIf;
 
@@ -252,13 +291,38 @@ private:
         const int direction,
         const size_t channel) const;
 
-    static constexpr std::string kArgIpAddr = "ipaddr";
-    static constexpr std::string kArgPort = "port";
-    static constexpr std::string kArgRcvBuf= "rcvbuf";
-    static constexpr std::string kArgLocalIpPort = "localipaddr";
-    static constexpr std::string kArgLocalPort = "localport";
-    static constexpr std::string kArgTimeout = "timeout";
+    template<typename T>
+    static constexpr SoapySDR::Range makeRange(const std::pair<T, T>& minMaxPair)
+    {
+        return SoapySDR::Range(minMaxPair.first, minMaxPair.second);
+    }
 
-    static constexpr std::string kRxStreamArgRxSampleBuffer = "rxSampleBuffer";
+    inline static const std::string kArgIpAddr = "ipaddr";
+    inline static const std::string kArgPort = "port";
+    inline static const std::string kArgRcvBuf= "rcvbuf";
+    inline static const std::string kArgLocalIpPort = "localipaddr";
+    inline static const std::string kArgLocalPort = "localport";
+    inline static const std::string kArgTimeout = "timeout";
+    inline static const std::string kArgStatusInterval = "statusInterval";
+    inline static const std::string kArgKeepaliveInterval = "keepaliveInterval";
+
+    inline static const std::string kRxStreamArgRxSampleBuffer = "rxSampleBuffer";
     static constexpr uint32_t kRxStreamArgRxSampleBufferDefault = 5 * 1024 * 1024;
+
+    inline static const std::string kTxStreamArgTxSampleBuffer = "txSampleBuffer";
+    static constexpr uint32_t kTxStreamArgTxSampleBufferDefault = 1 * 64 * 1024;
+
+    inline static const std::string kTxStreamArgTxFifoDurationTarget = "txFifoDurationTarget";
+    static constexpr uint32_t kTxStreamArgTxFifoDurationTargetDefault = 500;
+
+    inline static const std::string kTxStreamArgTxFifoLimit = "txFifoLimit";
+    static constexpr double kTxStreamArgTxFifoLimitDefault = 0.8;
+
+    inline static const std::string kGpioBank = "MAIN";
+
+    inline static const std::string kTimeCommand = "CMD";
+    inline static const std::string kTimeGps = "GPS";
+    inline static const std::string kTimeUtc = "UTC";
+    inline static const std::string kTimeUnspecified = "";
+        
 };

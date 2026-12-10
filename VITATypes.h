@@ -24,8 +24,45 @@
 
 #pragma once
 
+#include <cstdint>
+
+/** Platform-specific socket type. */
+typedef int SOCKET;
+
 /** nanoseconds past 1/1/1970. 0 if undefined/unavailable/unused */
 typedef long long TimestampNs;
+
+/** CS16 sample format. */
+struct SampleI16
+{
+    int16_t i;
+    int16_t q;
+};
+
+/** CF32 sample format. */
+struct SampleF32
+{
+    float i;
+    float q;
+};
+
+enum class SampleType
+{
+    /** CS16 sample format: SampleI16. */
+    CS16,
+    /** CF32 sample format: SampleF32. */
+    CF32,
+};
+
+enum class TimestampEpoch
+{
+    /** Unspecified epoch (VITA49 "Other time"). */
+    Unspecified,
+    /** Unix time_t epoch (VITA49 "UTC"). */
+    TimeT,
+    /** GPS epoch (VITA49 "GPS time"). */
+    GPS,
+};
 
 // These have the same values as SOAPY_SDR errors but defined separately to allow this VITA-49
 // coder to be used independently. Documentation copied from Soapy's Errors.h

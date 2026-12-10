@@ -1,4 +1,4 @@
-/*
+/**
  * @copyright Copyright (c) 2026 Landguard Systems Limited
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -42,9 +42,13 @@ VITA::VITA(
     std::string localIpAddr,
     uint16_t localPort,
     std::chrono::seconds timeout,
+    std::chrono::milliseconds statusInterval,
+    std::chrono::milliseconds keepaliveInterval,
     int rcvbuf) :
     mStatusRunning(true),
     mRxRunning(true),
+    mStatusInterval(statusInterval),
+    mKeepaliveInterval(keepaliveInterval),
     mGmInfo{},
     mGmStatus{},
     mGmInfoWrCounter(0),
@@ -129,10 +133,6 @@ VITA::VITA(
     localPort = ntohs(mLocalSockAddr.sin_port);
     Logger::logf(LOG_LEVEL_INFO, "VITA Bound to IP Address %s port %u", localIpAddr.c_str(), localPort);
 
-
-    // Create RX/TX threads
-    mRxStream = nullptr;
-
     mStatusThread = std::thread(&VITA::statusThread, this);
 
     mRxThread = std::thread(&VITA::rxThread, this);
@@ -172,144 +172,288 @@ VITA::~VITA()
     close(mSock);
 }
 
-// get the index of a stream. To see if it's Tx or Rx, ask s->isRx()
-uint32_t VITA::streamIndex(const void * s) const
+uint32_t VITA::getFreeStreamId()
 {
-    if(s)
+    while (true)
     {
-        if(s == mRxStream)
+        // Select a random unused stream ID
+        uint32_t streamId = rand();
+        if (streamId == 0)
         {
-            return 0;
+            continue;
         }
+        if (mRxStreams.find(streamId) != mRxStreams.end())
+        {
+            continue;
+        }
+        if (mTxStreams.find(streamId) != mTxStreams.end())
+        {
+            continue;
+        }
+        return streamId;
     }
-    return kBadStream;
 }
 
-void* VITA::setupRxStream(uint8_t channelMask, uint32_t rxBufferSamples)
+
+uint32_t VITA::setupRxStream(SampleType sampleType, uint8_t channelMask, uint32_t rxBufferSamples)
 {
-    if (mRxStream)
+    if (channelMask == 0)
     {
-        Logger::log(LOG_LEVEL_WARN, "Rx stream already running");
-        return mRxStream;
+        throw std::out_of_range("No channels selected");
     }
 
-    // Select a random stream ID
-    uint32_t sid = rand();
+    for (auto& rxStream : mRxStreams)
+    {
+        if (rxStream.second.getChannelMask() == channelMask)
+        {
+            Logger::log(LOG_LEVEL_WARN, "RX stream already running");
+            return mRxStreams.begin()->first;
+        }
+        else if ((rxStream.second.getChannelMask() & channelMask) != 0)
+        {
+            Logger::log(LOG_LEVEL_ERROR, "Some channels already in use");
+            throw std::out_of_range("Some channels already in use");
+        }
+    }
 
-    mRxChannels = std::popcount(channelMask);
-    // Ring buffer must be a multiple of the channel count to ensure we keep
-    // alignment even on overflows
-    mRxStream = new VITARxFifo(sid, rxBufferSamples, mRxChannels);
+    // The stream doesn't exist so go ahead and create it
+
+    // Select a random stream ID
+    auto streamId = getFreeStreamId();
+
+    mRxStreams.try_emplace(streamId, sampleType, rxBufferSamples, channelMask);
 
     // tell the device
     CmdSetupStream css(DIR_RX, channelMask, mLocalSockAddr.sin_addr.s_addr, ntohs(mLocalSockAddr.sin_port));
     css.hdr.sequenceNumber = getControlMessageNextSequence();
-    css.streamId = sid;
+    css.streamId = streamId;
     throwIfError(sendControlMessage(&css, sizeof(css), false));
 
-    return mRxStream;
+    return streamId;
 }
 
-
-VITAErrors VITA::activateStream(void * const stream, const TimestampNs timeNs, const size_t numElems)
+uint32_t VITA::setupTxStream(
+    SampleType sampleType,
+    uint8_t channelMask,
+    uint32_t txBufferSamples,
+    std::chrono::milliseconds txFifoDurationTarget,
+    double txFifoLimit)
 {
-    uint32_t chNum = streamIndex(stream);
-    if (chNum == kBadStream)
+    if (channelMask == 0)
     {
-        return VErrStream;
+        throw std::out_of_range("No channels selected");
     }
 
-    auto s = static_cast<VITARxFifo*>(stream);
-    bool rx = s->isRx();
-    if (rx && (timeNs || numElems))
+    for (auto& txStream : mTxStreams)
     {
-        return VErrUnsupported;
+        if (txStream.second.getChannelMask() == channelMask)
+        {
+            Logger::log(LOG_LEVEL_WARN, "TX stream already running");
+            return mTxStreams.begin()->first;
+        }
+        else if ((txStream.second.getChannelMask() & channelMask) != 0)
+        {
+            Logger::log(LOG_LEVEL_ERROR, "Some channels already in use");
+            throw std::out_of_range("Some channels already in use");
+        }
     }
 
-    if (rx)
+    // The stream doesn't exist so go ahead and create it
+
+    // Select a random stream ID
+    uint32_t streamId = getFreeStreamId();
+
+    sockaddr_in sdrTxSockAddr = {};
+    sdrTxSockAddr.sin_family = AF_INET;
     {
+        Lock lock(mRxStatusMutex);
+        sdrTxSockAddr.sin_addr.s_addr = mGmInfoPublic.general.txStreamIpAddr;
+        sdrTxSockAddr.sin_port = htons(mGmInfoPublic.general.txStreamPort);
+    }
+
+    // Find the smallest FIFO for the selected channels
+    uint32_t samplesCapacity = UINT32_MAX;
+    for (size_t channel = 0; channel < mTxChannelInfo.size(); channel++)
+    {
+        if ((1 << channel) & channelMask)
+        {
+            samplesCapacity = std::min(samplesCapacity, mTxChannelInfo[channel].fifoCapacity);
+        }
+    }
+
+    TimestampEpoch timestampEpoch;
+    switch (mGmInfo.general.flags & GMINFO_FLAG_TIME_MASK)
+    {
+    case GMINFO_FLAG_TIME_UNK:
+    default:
+        timestampEpoch = TimestampEpoch::Unspecified;
+        break;
+    case GMINFO_FLAG_TIME_UTC:
+        timestampEpoch = TimestampEpoch::TimeT;
+        break;
+    case GMINFO_FLAG_TIME_GPS:
+        timestampEpoch = TimestampEpoch::GPS;
+        break;
+    }
+
+    mTxStreams.try_emplace(
+        streamId,
+        streamId,
+        sampleType,
+        txBufferSamples,
+        channelMask,
+        samplesCapacity,
+        txFifoDurationTarget,
+        txFifoLimit,
+        mSock,
+        sdrTxSockAddr,
+        timestampEpoch);
+
+    // tell the device
+    CmdSetupStream css(DIR_TX, channelMask);
+    css.hdr.sequenceNumber = getControlMessageNextSequence();
+    css.streamId = streamId;
+    throwIfError(sendControlMessage(&css, sizeof(css), false));
+
+    return streamId;
+}
+
+VITAErrors VITA::activateStream(uint32_t streamId, const TimestampNs timeNs, const size_t numElems)
+{
+    // Try receive streams first
+    auto rxStreamIt = mRxStreams.find(streamId);
+    if (rxStreamIt != mRxStreams.end())
+    {
+        auto& rxStream = rxStreamIt->second;
+
+        if (timeNs || numElems)
+        {
+            return VErrUnsupported;
+        }
+
         double sampleRate;
         {
             Lock lock(mRxStatusMutex);
-            sampleRate = mGmStatusPublic.rxStatus[0].samplingRateHz;
+            sampleRate = mGmStatusPublic.rxStatus[std::countr_zero(rxStream.getChannelMask())].samplingRateHz;
         }
-        s->setRxOptions(sampleRate);
+        rxStream.setRxOptions(sampleRate);
+
+        // tell the device to start
+        CmdStartStream css(DIR_RX, 0);
+        css.hdr.sequenceNumber = getControlMessageNextSequence();
+        return resultToError(sendControlMessage(&css, sizeof(css), false));
     }
 
-    // tell the device to start [later]
-    CmdStartStream css(rx ? DIR_RX : DIR_TX, timeNs != 0);
-    css.hdr.sequenceNumber = getControlMessageNextSequence();
-    return resultToError(sendControlMessage(&css, sizeof(css), false));
+    // We didn't find a receive stream, how about a transmit stream?
+    auto txStreamIt = mTxStreams.find(streamId);
+    if (txStreamIt != mTxStreams.end())
+    {
+        auto& txStream = txStreamIt->second;
+
+        double sampleRate;
+        {
+            Lock lock(mRxStatusMutex);
+            sampleRate = mGmStatusPublic.txStatus[std::countr_zero(txStream.getChannelMask())].samplingRateHz;
+        }
+        txStream.setTxOptions(sampleRate);
+
+        // tell the device to start [later]
+        CmdStartStream css(DIR_TX, timeNs != 0);
+        css.hdr.sequenceNumber = getControlMessageNextSequence();
+        return resultToError(sendControlMessage(&css, sizeof(css), false));
+    }
+
+    // We didn't find a stream
+    return VErrStream;
 }
 
-
-VITAErrors VITA::deactivateStream(const void * stream, const TimestampNs timeNs)
+VITAErrors VITA::deactivateStream(uint32_t streamId, const TimestampNs timeNs)
 {
-    uint32_t chNum = streamIndex(stream);
-    if(chNum == kBadStream)
+    // Try receive streams first
+    auto rxStreamIt = mRxStreams.find(streamId);
+    if (rxStreamIt != mRxStreams.end())
     {
-        return VErrStream;
+        if (timeNs)
+        {
+            return VErrUnsupported;
+        }
+
+        CmdStopStream css(DIR_RX);
+        css.hdr.sequenceNumber = getControlMessageNextSequence();
+        return resultToError(sendControlMessage(&css, sizeof(css), false));
     }
 
-    auto s = static_cast<const VITARxFifo*>(stream);
-    bool rx = s->isRx();
-    if (rx && (timeNs))
+    // We didn't find a receive stream, how about a transmit stream?
+    auto txStreamIt = mTxStreams.find(streamId);
+    if (txStreamIt != mTxStreams.end())
     {
-        return VErrUnsupported;
+        if (timeNs)
+        {
+            return VErrUnsupported;
+        }
+
+        auto& txStream = txStreamIt->second;
+        txStream.putShutdown();
+
+        CmdStopStream css(DIR_TX);
+        css.hdr.sequenceNumber = getControlMessageNextSequence();
+        auto result = resultToError(sendControlMessage(&css, sizeof(css), false));
+
+        return result;
     }
 
-    // tell the device to stop
-    CmdStopStream css(DIR_RX);
-    css.hdr.sequenceNumber = getControlMessageNextSequence();
-    return resultToError(sendControlMessage(&css, sizeof(css), false));
+    // We didn't find a stream
+    return VErrStream;
 }
 
-// this does Rx
-bool VITA::closeStream(void * stream)
+void VITA::closeStream(uint32_t streamId)
 {
-    uint32_t chNum = streamIndex(stream);
-    if(chNum == kBadStream)
+    // Try receive streams first
+    auto rxStreamIt = mRxStreams.find(streamId);
+    if (rxStreamIt != mRxStreams.end())
     {
-        return false;
-    }
-
-    VITARxFifo * s = (VITARxFifo *)stream;
-    bool rx = s->isRx();
-    delete s;
-    if(rx)
-    {
-        mRxStream = nullptr;
         mTimestampNanosecondsLastPacket = 0;
+
+        mRxStreams.erase(streamId);
+        return;
     }
-    return true;
+
+    // We didn't find a receive stream, how about a transmit stream?
+    auto txStreamIt = mTxStreams.find(streamId);
+    if (txStreamIt != mTxStreams.end())
+    {
+        mTxStreams.erase(streamId);
+        return;
+    }
+
+    // We didn't find a stream. Nothing we can do here.
 }
 
 int VITA::readRxStream(
-    void * stream,
+    uint32_t streamId,
     void* const* buffs,
     const size_t numElems,
     int& flags,
     TimestampNs& timestampNanoseconds,
     std::chrono::microseconds timeoutMicroseconds)
 {
-    VITARxFifo * b = (VITARxFifo *)stream;
-    uint32_t chNum = streamIndex(stream);
-    if (chNum == kBadStream || !b->isRx())
+    auto rxStreamIt = mRxStreams.find(streamId);
+    if (rxStreamIt == mRxStreams.end())
     {
         return VErrStream;
     }
+    auto& rxStream = rxStreamIt->second;
 
     flags = 0;
-    int32_t result = b->get(
-        reinterpret_cast<SampleI16* const *>(buffs),
-        mRxChannels,
+    int32_t result = rxStream.get(
+        buffs,
         numElems,
         timestampNanoseconds,
         timeoutMicroseconds);
 
     if (result == 0)
     {
-        // Report timeout rather than zero samples as that confuses GNU Radio into thinking it has
+        // Report timeout rather than zero samples, as zero confuses GNU Radio into thinking it has
         // actual data
         return VErrTimeout;
     }
@@ -319,6 +463,54 @@ int VITA::readRxStream(
         flags |= VSFHasTime;
     }
     return result;
+}
+
+int VITA::writeTxStream(
+    uint32_t streamId,
+    const void* const* buffs,
+    const size_t numElems,
+    int& flags,
+    const TimestampNs timestampNanoseconds,
+    std::chrono::microseconds timeoutMicroseconds)
+{
+    auto txStreamIt = mTxStreams.find(streamId);
+    if (txStreamIt == mTxStreams.end())
+    {
+        return VErrStream;
+    }
+    auto& txStream = txStreamIt->second;
+
+    return txStream.put(
+        buffs,
+        numElems,
+        (flags & VSFHasTime) ? timestampNanoseconds : 0,
+        (flags & VSFEndBurst),
+        timeoutMicroseconds);
+}
+
+
+int VITA::readStreamStatus(
+    uint32_t streamId,
+    uint8_t& chanMask,
+    std::chrono::microseconds timeoutMicroseconds)
+{
+    // Try receive streams first
+    auto rxStreamIt = mRxStreams.find(streamId);
+    if (rxStreamIt != mRxStreams.end())
+    {
+        // Async status isn't supported for RX streams.
+        return VITAErrors::VErrUnsupported;
+    }
+
+    // We didn't find a receive stream, how about a transmit stream?
+    auto txStreamIt = mTxStreams.find(streamId);
+    if (txStreamIt != mTxStreams.end())
+    {
+        return txStreamIt->second.getSdrErrors(chanMask, timeoutMicroseconds);
+    }
+
+    // We didn't find a stream.
+    return VITAErrors::VErrStream;
 }
 
 RSP_ACK_RESULT VITA::sendControlMessage(const void* buf, uint32_t buflen, bool noResponse)
@@ -368,6 +560,43 @@ RSP_ACK_RESULT VITA::sendControlMessage(const void* buf, uint32_t buflen, bool n
     }
 }
 
+void VITA::updateSampleRate(Direction dir, uint32_t channel, double sampleRate)
+{
+    CmdSetSRate cssr(dir, channel, sampleRate);
+    cssr.hdr.sequenceNumber = getControlMessageNextSequence();
+    VITA::throwIfError(sendControlMessage(&cssr, sizeof(cssr), false));
+
+    uint8_t channelMask = (1 << channel);
+    if (dir == DIR_RX)
+    {
+        {
+            Lock lock(mRxStatusMutex);
+            mGmStatusPublic.rxStatus[channel].samplingRateHz = sampleRate;
+        }
+        for (auto& rxStream : mRxStreams)
+        {
+            if (rxStream.second.getChannelMask() & channelMask)
+            {
+                rxStream.second.setRxOptions(sampleRate);
+            }
+        }
+    }
+    else // DIR_TX
+    {
+        {
+            Lock lock(mRxStatusMutex);
+            mGmStatusPublic.txStatus[channel].samplingRateHz = sampleRate;
+        }
+        for (auto& txStream : mTxStreams)
+        {
+            if (txStream.second.getChannelMask() & channelMask)
+            {
+                txStream.second.setTxOptions(sampleRate);
+            }
+        }
+    }
+}
+
 uint8_t VITA::getControlMessageNextSequence()
 {
     return ++mCommandLastSequence;
@@ -375,49 +604,144 @@ uint8_t VITA::getControlMessageNextSequence()
 
 
 // we have a control message reply. This is usually a status
-void VITA::decodeControlMessage(const in_pktinfo* pktInfo, const MsgHdr* hdr)
+void VITA::decodeControlMessage(const in_pktinfo* pktInfo, const uint8_t* buf, const size_t buflen)
 {
-    switch (hdr->pktId)
+    MsgHdr hdr;
+    std::copy_n(buf, sizeof(hdr), reinterpret_cast<uint8_t*>(&hdr));
+    switch (hdr.pktId)
     {
     case IND_STATUS:
     {
         Lock lock(mRxStatusMutex);
-        mGmStatus = reinterpret_cast<const IndStatus*>(hdr)->status;
+
+        IndStatus ind = {};
+        // Copy buf into ind and then into mGmStatus
+        std::copy_n(buf, std::min(buflen, sizeof(ind)), reinterpret_cast<uint8_t*>(&ind));
+        mGmStatus = ind.status;
+
+        for (auto& txStream : mTxStreams)
+        {
+            uint32_t fifoSpace = UINT32_MAX;
+            uint8_t sdrOverflowMask = 0;
+            uint8_t sdrUnderflowMask = 0;
+            bool txOn = false;
+
+            for (auto channelId = 0; channelId < mGmInfo.general.numTxChannels; channelId++)
+            {
+                const auto channelMask = 1 << channelId;
+                if (!(txStream.second.getChannelMask() & channelMask))
+                {
+                    continue; // This stream doesn't contain this channel
+                }
+
+                // Use the smallest FIFO estimate of all channels
+                fifoSpace = std::min(fifoSpace, mGmStatus.txStatus[channelId].fifoSpace);
+
+                txOn = txOn || ((mGmStatus.txStatus[channelId].flags & GMTXF_TX_MASK) == GMTXF_TX_ON);
+
+                if (mGmStatus.txStatus[channelId].flags & GMTXF_OVERFLOW)
+                {
+                    sdrOverflowMask |= channelMask;
+                }
+                if (mGmStatus.txStatus[channelId].flags & GMTXF_UNDERFLOW)
+                {
+                    sdrUnderflowMask |= channelMask;
+                }
+            }
+
+            txStream.second.setEstimate(
+                fifoSpace,
+                txOn);
+            if (sdrOverflowMask)
+            {
+                txStream.second.setSdrOverflow(sdrOverflowMask);
+            }
+            if (sdrUnderflowMask)
+            {
+                txStream.second.setSdrUnderflow(sdrUnderflowMask);
+            }
+        }
+
         mGmStatusWrCounter++;
         break;
     }
     case RSP_INFO:
     {
         Lock lock(mRxStatusMutex);
+
+        RspInfo rsp = {};
+        // Copy buf into rsp
+        std::copy_n(buf, std::min(buflen, sizeof(rsp)), reinterpret_cast<uint8_t*>(&rsp));
+
         if (pktInfo != nullptr && !mLocalAddrOverride)
         {
             // We bound our socket to 0.0.0.0, so capture the address we received the SDR's info
             // reply on so we know what IP address to tell it to use for data
             mLocalSockAddr.sin_addr = pktInfo->ipi_addr;
         }
-        mGmInfo.general = reinterpret_cast<const RspInfo*>(hdr)->info;
+
+        mGmInfo.general = rsp.info;
+
+        mRxChannelInfo.clear();
+        mRxChannelInfo.resize(rsp.info.numRxChannels);
+        mTxChannelInfo.clear();
+        mTxChannelInfo.resize(rsp.info.numTxChannels);
+
         mGmInfoWrCounter++;
         break;
     }
     case RSP_CHAN_INFO:
     {
         Lock lock(mRxStatusMutex);
-        auto rsp = reinterpret_cast<const RspChanInfo*>(hdr);
-        if (rsp->dir == DIR_TX)
+
+        RspChanInfo rsp = {};
+        // Copy buf into rsp
+        std::copy_n(buf, std::min(buflen, sizeof(rsp)), reinterpret_cast<uint8_t*>(&rsp));
+
+        if (rsp.dir == DIR_TX)
         {
-            if (rsp->ch < gmMaxTxChannels)
+            if (rsp.ch < mTxChannelInfo.size())
             {
-                mGmInfo.txChannels[rsp->ch] = rsp->info;
+                auto& txChannelInfo = mTxChannelInfo[rsp.ch];
+                txChannelInfo.frequencyMinMax = std::make_pair(rsp.minFrequencyHz, rsp.maxFrequencyHz);
+                txChannelInfo.bandwidthMinMax = std::make_pair(rsp.minBandwidthHz, rsp.maxBandwidthHz);
+                txChannelInfo.sampleRateMinMax = std::make_pair(rsp.minSamplingRateHz, rsp.maxSamplingRateHz);
+                txChannelInfo.gainMinMax = std::make_pair(rsp.minGaindB, rsp.maxGaindB);
+                txChannelInfo.upconverterRatioMinMax = std::make_pair(1, rsp.maxDcRatio);
+                txChannelInfo.fifoCapacity = rsp.fifoCapacity;
             }
         }
         else
         {
-            if (rsp->ch < gmMaxRxChannels)
+            if (rsp.ch < mRxChannelInfo.size())
             {
-                mGmInfo.rxChannels[rsp->ch] = rsp->info;
+                auto& rxChannelInfo = mRxChannelInfo[rsp.ch];
+                rxChannelInfo.frequencyMinMax = std::make_pair(rsp.minFrequencyHz, rsp.maxFrequencyHz);
+                rxChannelInfo.bandwidthMinMax = std::make_pair(rsp.minBandwidthHz, rsp.maxBandwidthHz);
+                rxChannelInfo.sampleRateMinMax = std::make_pair(rsp.minSamplingRateHz, rsp.maxSamplingRateHz);
+                rxChannelInfo.gainMinMax = std::make_pair(rsp.minGaindB, rsp.maxGaindB);
+                rxChannelInfo.downconverterRatioMinMax = std::make_pair(1, rsp.maxDcRatio);
             }
         }
+
         mGmInfoWrCounter++;
+        break;
+    }
+    case RSP_GPIO:
+    {
+        Lock commandResponseLock(mCommandResponseMutex);
+
+        //  Save GPIO response. Zero mCommandLastGpio and copy buf to it
+        std::fill_n(reinterpret_cast<uint8_t*>(&mCommandLastGpio), sizeof(mCommandLastGpio), 0U);
+        std::copy_n(buf, std::min(buflen, sizeof(mCommandLastGpio)), reinterpret_cast<uint8_t*>(&mCommandLastGpio));
+
+        // Invent a successful ACK to unblock sendControlMessage()
+        mCommandLastAck = RspAck();
+        mCommandLastAck.pktIdAck = RSP_GPIO;
+        mCommandLastAck.sequenceNumberAck = mCommandLastGpio.sequenceNumberAck;
+        mCommandLastAck.result = RSP_ACK_RESULT_OK;
+
+        mCommandResponseSignal.notify_all();
         break;
     }
     case RSP_NAK:
@@ -427,13 +751,17 @@ void VITA::decodeControlMessage(const in_pktinfo* pktInfo, const MsgHdr* hdr)
     case RSP_ACK:
     {
         Lock commandResponseLock(mCommandResponseMutex);
-        mCommandLastAck = *reinterpret_cast<const RspAck*>(hdr);
+
+        // Zero mCommandLastAck and copy buf into it
+        std::fill_n(reinterpret_cast<uint8_t*>(&mCommandLastAck), sizeof(mCommandLastAck), 0U);
+        std::copy_n(buf, std::min(buflen, sizeof(mCommandLastAck)), reinterpret_cast<uint8_t*>(&mCommandLastAck));
+
         mCommandResponseSignal.notify_all();
         break;
     }
     default:
         // It's garbage. Log another error in some way
-        Logger::logf(LOG_LEVEL_ERROR, "Discarded unknown control packet %u", hdr->pktId);
+        Logger::logf(LOG_LEVEL_ERROR, "Discarded unknown control packet %u", hdr.pktId);
         break;
     }
 }
@@ -446,7 +774,7 @@ void VITA::statusThread()
         bool running;
         {
             std::unique_lock<decltype(mStatusRunningMutex)> runningLock(mStatusRunningMutex);
-            mStatusRunningCV.wait_for(runningLock, std::chrono::seconds(1), [&]
+            mStatusRunningCV.wait_for(runningLock, mKeepaliveInterval, [&]
             {
                 // End wait early if shutdown is signalled
                 return !mStatusRunning;
@@ -459,14 +787,22 @@ void VITA::statusThread()
         }
 
         // Send main keepalive
-        CmdGetStatus cgs(100ms);
+        CmdGetStatus cgs(mStatusInterval);
         cgs.hdr.sequenceNumber = getControlMessageNextSequence();
         sendControlMessage(&cgs, sizeof(cgs), true);
 
-        if (mRxStream)
+        if (!mRxStreams.empty())
         {
             // Send RX stream keepalive
             CmdStreamPing streamPing(DIR_RX);
+            streamPing.hdr.sequenceNumber = getControlMessageNextSequence();
+            sendControlMessage(&streamPing, sizeof(streamPing), true);
+        }
+
+        if (!mTxStreams.empty())
+        {
+            // Send TX stream keepalive
+            CmdStreamPing streamPing(DIR_TX);
             streamPing.hdr.sequenceNumber = getControlMessageNextSequence();
             sendControlMessage(&streamPing, sizeof(streamPing), true);
         }
@@ -476,16 +812,14 @@ void VITA::statusThread()
 // this runs in a separate thread, shared across the control interface and all streams for one device.
 void VITA::rxThread()
 {
-    constexpr uint32_t rxBufSize = 1500; // Maximum Ethernet payload size
+    constexpr size_t rxBufSize = 1500; // Maximum Ethernet payload size
 
     while (mRxRunning)
     {
         sockaddr senderAddr = {};
+
         uint8_t rxBuf[rxBufSize] = {};
         MsgHdr* msgHdr = (MsgHdr*)rxBuf;
-        pollfd pollSock = {};
-        pollSock.fd = mSock;
-        pollSock.events = POLLIN;
 
         iovec rxVec = {};
         rxVec.iov_base = rxBuf;
@@ -499,6 +833,9 @@ void VITA::rxThread()
         rxMsg.msg_control = &rxControlBuf;
         rxMsg.msg_controllen = sizeof(rxControlBuf);
         
+        pollfd pollSock = {};
+        pollSock.fd = mSock;
+        pollSock.events = POLLIN;
         auto pollResult = poll(&pollSock, 1, 100);
         if (pollResult > 0)
         {
@@ -517,15 +854,22 @@ void VITA::rxThread()
                 auto rxLen = (size_t)r;
                 if (rxLen >= sizeof(*msgHdr) && msgHdr->magic == GmHdrMagic)
                 {
-                    // Looks like a control message
-
-                    cmsghdr* rxControl = CMSG_FIRSTHDR(&rxMsg);
-                    in_pktinfo* rxInfo = nullptr;
-                    if (rxControl != nullptr && rxControl->cmsg_level == IPPROTO_IP && rxControl->cmsg_type == IP_PKTINFO)
+                    if (msgHdr->protocolVersionMajor == CurrentProtocolVersionMajor)
                     {
-                        rxInfo = (in_pktinfo*)CMSG_DATA(rxControl);
+                        // Looks like a control message
+
+                        cmsghdr* rxControl = CMSG_FIRSTHDR(&rxMsg);
+                        in_pktinfo* rxInfo = nullptr;
+                        if (rxControl != nullptr && rxControl->cmsg_level == IPPROTO_IP && rxControl->cmsg_type == IP_PKTINFO)
+                        {
+                            rxInfo = (in_pktinfo*)CMSG_DATA(rxControl);
+                        }
+                        decodeControlMessage(rxInfo, rxBuf, rxLen);
                     }
-                    decodeControlMessage(rxInfo, msgHdr);
+                    else
+                    {
+                        Logger::logf(LOG_LEVEL_WARN, "Discarded control message with incompatible version %u.%u", msgHdr->protocolVersionMajor, msgHdr->protocolVersionMinor);
+                    }
                 }
                 else if (rxLen >= 12)
                 {
@@ -562,17 +906,14 @@ void VITA::rxThread()
                         Logger::log(LOG_LEVEL_WARN, "Discarded VITA packet with missing stream ID");
                         continue;
                     }
-                    v49StreamId sid = htonl(v49Buf[pktDataOffset]);
-                    if (!mRxStream)
+                    v49StreamId streamId = htonl(v49Buf[pktDataOffset]);
+                    auto rxStreamIt = mRxStreams.find(streamId);
+                    if (rxStreamIt == mRxStreams.end())
                     {
-                        Logger::log(LOG_LEVEL_WARN, "Discarded unexpected VITA packet");
+                        Logger::logf(LOG_LEVEL_WARN, "Discarded VITA packet for unknown stream %u", streamId);
                         continue;
                     }
-                    if (mRxStream->sid() != sid)
-                    {
-                        Logger::logf(LOG_LEVEL_WARN, "Discarded VITA packet for unknown stream %u", sid);
-                        continue;
-                    }
+                    auto& rxStream = rxStreamIt->second;
                     pktDataOffset += V49_STREAM_ID_WORDS;
 
                     // Check for class identifier
@@ -634,7 +975,7 @@ void VITA::rxThread()
                         Logger::log(LOG_LEVEL_WARN, "Discarded empty VITA packet");
                         continue;
                     }
-                    mRxStream->rxPacket((const SampleI16*)&v49Buf[pktDataOffset], pktNum, pktDataWords, timestampSeconds, timestampPicoseconds);
+                    rxStream.rxPacket((const SampleI16*)&v49Buf[pktDataOffset], pktNum, pktDataWords, timestampSeconds, timestampPicoseconds);
                 }
                 else
                 {
@@ -644,7 +985,7 @@ void VITA::rxThread()
 
             if (pollSock.revents & POLLERR)
             {
-                // An asynchronous socket error occurred
+                // An asynchronous socket error occurred, and this thread received it
                 int sockErrno = {};
                 socklen_t sockErrnoLen = sizeof(sockErrno);
                 if (0 == getsockopt(mSock, SOL_SOCKET, SO_ERROR, &sockErrno, &sockErrnoLen))
@@ -686,6 +1027,10 @@ void VITA::rxThread()
     }
 }
 
+
+// this runs in a separate thread for each stream
+
+
 const VITA::GmInfo* VITA::getGmInfo()
 {
     if (mGmInfoRdCounter != mGmInfoWrCounter)
@@ -708,11 +1053,36 @@ const GmStatus* VITA::getGmStatus()
     return &mGmStatusPublic;
 }
 
-uint64_t VITA::getTimestampLastPacket()
+uint64_t VITA::getSdrTime()
 {
-    return mTimestampNanosecondsLastPacket;
+    // Transfer status if needed
+    getGmStatus();
+
+    if (mGmStatusPublic.timestampNanoseconds != 0)
+    {
+        return mGmStatusPublic.timestampNanoseconds;
+    }
+    else
+    {
+        // This SDR doesn't report time in status packets so instead report from the RX stream
+        return mTimestampNanosecondsLastPacket;
+    }
 }
 
+const RspGpio* VITA::getRspGpio()
+{
+    return &mCommandLastGpio;
+}
+
+const VITA::RxChannelInfo& VITA::getRxChannelInfo(size_t channel) const
+{
+    return mRxChannelInfo.at(channel);
+}
+
+const VITA::TxChannelInfo& VITA::getTxChannelInfo(size_t channel) const
+{
+    return mTxChannelInfo.at(channel);
+}
 
 std::vector<std::string> VITA::scanForGuardsman(
     const std::string& probeIpAddr,
